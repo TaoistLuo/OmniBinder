@@ -158,7 +158,7 @@ static bool recvFullMessage(TcpConnection& transport, Message& msg, int timeout_
             if (input.size() >= MESSAGE_HEADER_SIZE) {
                 MessageHeader hdr;
                 if (!Message::parseHeader(input.data(), input.size(), hdr)) return false;
-                size_t total = MESSAGE_HEADER_SIZE + hdr.length;
+                size_t total = MESSAGE_HEADER_SIZE + hdr.length + MESSAGE_CRC_SIZE;
                 if (input.size() >= total) {
                     msg.header = hdr;
                     if (hdr.length > 0) msg.payload.assign(input.data() + MESSAGE_HEADER_SIZE, hdr.length);
@@ -395,7 +395,8 @@ int main() {
     }
     assert(proxy.isConnected());
     std::atomic<int> topic_hits(0);
-    proxy.SubscribeItemTopic([&topic_hits](const demo::ItemTopic&) { topic_hits++; });
+    proxy.SubscribeItemTopic(omnibinder::TopicCallbackMode::OnChange,
+        [&topic_hits](const demo::ItemTopic&) { topic_hits++; });
     TcpConnection broadcast_rogue;
     assert(connectTcp(broadcast_rogue, "127.0.0.1", server.service.port()));
     Message bad_broadcast(MessageType::MSG_BROADCAST, 9002);
@@ -585,7 +586,7 @@ static bool recvFullMessage(omnibinder::TcpConnection& transport, omnibinder::Me
             if (input.size() >= omnibinder::MESSAGE_HEADER_SIZE) {
                 omnibinder::MessageHeader hdr;
                 if (!omnibinder::Message::parseHeader(input.data(), input.size(), hdr)) return false;
-                size_t total = omnibinder::MESSAGE_HEADER_SIZE + hdr.length;
+                size_t total = omnibinder::MESSAGE_HEADER_SIZE + hdr.length + omnibinder::MESSAGE_CRC_SIZE;
                 if (input.size() >= total) {
                     msg.header = hdr;
                     if (hdr.length > 0) msg.payload.assign(input.data() + omnibinder::MESSAGE_HEADER_SIZE, hdr.length);
@@ -833,7 +834,7 @@ int main() {
     }
     assert(omni_runtime_is_ready(sub_runtime));
     std::atomic<int> topic_hits(0);
-    demo_ItemService_proxy_subscribe_item_topic(&proxy, topicCallback, &topic_hits);
+    demo_ItemService_proxy_subscribe_item_topic(&proxy, OMNI_TOPIC_CALLBACK_ON_CHANGE, topicCallback, &topic_hits);
     omnibinder::TcpConnection broadcast_rogue;
     assert(connectTcp(broadcast_rogue, "127.0.0.1", omni_service_port(server.service)));
     omnibinder::Message bad_broadcast(omnibinder::MessageType::MSG_BROADCAST, 9202);
@@ -1096,7 +1097,7 @@ protected:
             "}\n"
             "service ItemService {\n"
             "    Item echoItem(Item item);\n"
-            "    publishes ItemTopic;\n"
+            "    publishes ItemTopic period 0;\n"
             "}";
 
         idl_path_ = dir_ + "/guarded.bidl";

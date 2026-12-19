@@ -525,6 +525,19 @@ int OmniRuntime::Impl::restorePublishTopic(const std::string& topic, const std::
     if (!decodeBoolReplyPayload(reply, pub_accepted) || !pub_accepted) {
         OMNI_LOG_WARN(LOG_TAG, "restore publish topic failed for %s", topic.c_str());
     }
+    // 保留已有发布状态的 epoch/seq/缓存与定时器；仅当状态缺失时按 IDL 声明周期补建
+    if (!findTopicPublish(topic)) {
+        uint32_t period_ms = 0;
+        const std::vector<PublishedTopicInfo>& topics =
+            sit->second->service->publishedTopics();
+        for (size_t i = 0; i < topics.size(); ++i) {
+            if (topics[i].name == topic) {
+                period_ms = topics[i].period_ms;
+                break;
+            }
+        }
+        ensureTopicPublish(topic, fnv1a_32(topic), owner, idl_hash, period_ms);
+    }
     return 0;
 }
 

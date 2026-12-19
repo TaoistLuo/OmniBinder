@@ -115,6 +115,13 @@ typedef int (*omni_invoke_callback_t)(uint32_t method_id,
 typedef void (*omni_topic_callback_t)(uint32_t topic_id,
     const omni_buffer_t* data, void* user_data);
 
+/* @brief 话题订阅回调模式
+ * @note  EVERY_FRAME 每帧回调（含同 seq 周期重发）；ON_CHANGE 仅新样本版本回调 */
+typedef enum omni_topic_callback_mode_t {
+    OMNI_TOPIC_CALLBACK_EVERY_FRAME = 0,
+    OMNI_TOPIC_CALLBACK_ON_CHANGE   = 1
+} omni_topic_callback_mode_t;
+
 /* @brief 服务实例信息（实例发现结果）
  * @note  回调传入的指针仅在本次回调执行期间有效，回调返回后不可保存。 */
 typedef struct omni_service_instance_t {
@@ -249,10 +256,12 @@ void omni_service_add_method_ex(omni_service_t* svc, uint32_t method_id, const c
  * @param[in] svc         服务实例
  * @param[in] topic_name  topic 名称
  * @param[in] idl_hash    topic IDL 哈希（由 omni-idlc 生成）
+ * @param[in] period_ms   周期刷新间隔（ms）；0 表示每次 broadcast 只立即发一次
  * @note 生成的 C stub 在创建时自动调用；服务注册成功（onStart）时自动向
  *       ServiceManager 声明发布关系，业务不需要手动 publish。
  */
-void omni_service_add_topic(omni_service_t* svc, const char* topic_name, uint32_t idl_hash);
+void omni_service_add_topic(omni_service_t* svc, const char* topic_name,
+    uint32_t idl_hash, uint32_t period_ms);
 
 /* @brief 获取服务监听端口（注册后有效） */
 uint16_t omni_service_port(const omni_service_t* svc);
@@ -455,9 +464,10 @@ void omni_runtime_stop_heartbeat(omni_runtime_t* client, const char* service_nam
  * @param[in] client     runtime 实例
  * @param[in] topic_name topic 名称
  * @param[in] idl_hash   发布者 topic IDL 哈希（由 omni-idlc 生成；传 0 表示不声明）
+ * @param[in] period_ms  周期刷新间隔（ms）；0 表示每次 broadcast 只立即发一次
  * @return 0 成功，<0 失败 */
 int  omni_runtime_publish_topic(omni_runtime_t* client, const char* topic_name,
-         uint32_t idl_hash);
+         uint32_t idl_hash, uint32_t period_ms);
 /* @note data 只读、归调用者所有；调用返回后可 omni_buffer_destroy。 */
 int  omni_runtime_broadcast(omni_runtime_t* client, uint32_t topic_id,
          const omni_buffer_t* data);
@@ -469,7 +479,8 @@ int  omni_runtime_broadcast(omni_runtime_t* client, uint32_t topic_id,
  * @param[in] user_data         用户数据（归调用方所有，必须覆盖订阅期间）
  * @return 0 成功；发布者哈希与期望不一致时返回 ERR_IDL_MISMATCH 且不投递数据 */
 int  omni_runtime_subscribe_topic(omni_runtime_t* client, const char* topic_name,
-         uint32_t expected_idl_hash, omni_topic_callback_t callback, void* user_data);
+         uint32_t expected_idl_hash, omni_topic_callback_mode_t mode,
+         omni_topic_callback_t callback, void* user_data);
 int  omni_runtime_unsubscribe_topic(omni_runtime_t* client, const char* topic_name);
 
 /* 服务状态 watch */

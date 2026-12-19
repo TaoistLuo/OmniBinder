@@ -385,7 +385,7 @@ int main(int argc, char* argv[]) {
             needed[i].store(TOPIC_ROUNDS, std::memory_order_relaxed);
         }
 
-        proxy.SubscribePerfTopic(
+        proxy.SubscribePerfTopic(omnibinder::TopicCallbackMode::OnChange,
             [&](const perf::PerfTopic& msg) {
                 int sz = static_cast<int>(msg.payload.size());
                 int idx = -1;

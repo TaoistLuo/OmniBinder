@@ -22,7 +22,7 @@ public:
         iface_.methods.push_back(MethodInfo(METHOD_ECHO, "Echo"));
         iface_.methods.push_back(MethodInfo(METHOD_SLOW_ECHO, "SlowEcho"));
         // start() 激活服务阶段统一向 SM 发布，避免测试线程提前驱动 runtime
-        declarePublishedTopic("reconnect/topic", 0);
+        declarePublishedTopic("reconnect/topic", 0, 0);
     }
     const char* serviceName() const override { return "ReconnectService"; }
     const InterfaceInfo& interfaceInfo() const override { return iface_; }

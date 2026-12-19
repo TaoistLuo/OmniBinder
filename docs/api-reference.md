@@ -552,40 +552,38 @@ public:
     // 声明发布话题
     // topic_name: 话题名
     // 返回: 0 成功，负值为错误码
-    int publishTopic(const std::string& topic_name);
-
-    // 声明发布话题（携带 IDL 哈希）
+    // 声明发布话题（携带 IDL 哈希与周期）
     // topic_name: 话题名
     // idl_hash:   发布者 topic IDL 哈希（由 omni-idlc 生成；0 表示不声明）
+    // period_ms:  周期刷新间隔（ms）；0 表示每次 broadcast 只立即发送一次
     // 返回: 0 成功，负值为错误码
     // 注意: 订阅者声明了期望哈希时，发布者哈希会经 SM 转发给订阅者，
     //       不一致将导致订阅失败（ERR_IDL_MISMATCH）且不投递数据
-    int publishTopic(const std::string& topic_name, uint32_t idl_hash);
+    int publishTopic(const std::string& topic_name, uint32_t idl_hash, uint32_t period_ms);
 
-    // 广播话题数据（发送给所有订阅者）
+    // 广播最新状态快照（发送给所有订阅者）
     // topic_id: 话题ID
-    // data: 广播数据
+    // data: 完整的最新状态快照
     // 返回: 0 成功，负值为错误码
+    // 行为: 更新缓存、seq 递增、立即发送；period_ms > 0 时把周期定时器重置为本次调用后 period_ms
     int broadcast(uint32_t topic_id, const Buffer& data);
+
+    // 订阅回调模式：EveryFrame 每帧回调（含同 seq 周期重发）；OnChange 仅证明有新版本时回调
+    enum class TopicCallbackMode : uint8_t { EveryFrame = 0, OnChange = 1 };
 
     // 订阅话题
     // topic_name: 话题名
-    // on_message: 收到广播时的回调函数（默认在 owner event-loop 线程执行）
-    // on_error: 订阅错误回调
-    // 返回: 0 成功，负值为错误码
-    int subscribeTopic(const std::string& topic_name,
+    // mode:       回调模式
+    // on_message: 消息回调（在 owner event-loop 线程执行）
+    // on_error:   订阅错误回调
+    int subscribeTopic(const std::string& topic_name, TopicCallbackMode mode,
                        const TopicCallback& on_message,
                        const TopicErrorCallback& on_error);
 
     // 订阅话题（携带期望 IDL 哈希）
-    // topic_name:         话题名
-    // expected_idl_hash:  订阅者期望的 topic IDL 哈希（由 omni-idlc 生成；0 表示不校验）
-    // on_message:         收到广播时的回调函数（默认在 owner event-loop 线程执行）
-    // on_error:           订阅错误回调；发布者哈希不匹配时收到 ERR_IDL_MISMATCH
-    // 返回: 0 成功；发布者哈希与期望不一致时返回 ERR_IDL_MISMATCH 且不投递数据
-    // 注意: 发布者尚未上线时订阅成功，待发布者通知到达后校验
     int subscribeTopic(const std::string& topic_name,
                        uint32_t expected_idl_hash,
+                       TopicCallbackMode mode,
                        const TopicCallback& on_message,
                        const TopicErrorCallback& on_error);
 
@@ -618,6 +616,7 @@ public:
     int subscribeTopic(const TopicSubscriptionSelector& selector,
                        const std::string& topic_name,
                        uint32_t expected_idl_hash,
+                       TopicCallbackMode mode,
                        const TopicSourceCallback& on_message,
                        const TopicErrorCallback& on_error);
 
@@ -1487,12 +1486,18 @@ int  omni_runtime_invoke_oneway_instance(omni_runtime_t* runtime, const char* se
 ```c
 
 /* 话题 */
+typedef enum omni_topic_callback_mode_t {
+    OMNI_TOPIC_CALLBACK_EVERY_FRAME = 0,
+    OMNI_TOPIC_CALLBACK_ON_CHANGE   = 1
+} omni_topic_callback_mode_t;
+
 int  omni_runtime_publish_topic(omni_runtime_t* runtime, const char* topic_name,
-         uint32_t idl_hash);
+         uint32_t idl_hash, uint32_t period_ms);
 int  omni_runtime_broadcast(omni_runtime_t* runtime, uint32_t topic_id,
          const omni_buffer_t* data);
 int  omni_runtime_subscribe_topic(omni_runtime_t* runtime, const char* topic_name,
-         uint32_t expected_idl_hash, omni_topic_callback_t callback, void* user_data);
+         uint32_t expected_idl_hash, omni_topic_callback_mode_t mode,
+         omni_topic_callback_t callback, void* user_data);
 int  omni_runtime_unsubscribe_topic(omni_runtime_t* runtime, const char* topic_name);
 
 /* 服务状态 watch */
@@ -1541,7 +1546,8 @@ void omni_service_add_method_ex(omni_service_t* svc,
 /* 声明服务发布的 topic；服务注册成功时自动 publish，业务无需手动调用 */
 void omni_service_add_topic(omni_service_t* svc,
                             const char* topic_name,
-                            uint32_t idl_hash);
+                            uint32_t idl_hash,
+                            uint32_t period_ms);
 
 /* 服务配置 */
 uint16_t    omni_service_port(const omni_service_t* svc);

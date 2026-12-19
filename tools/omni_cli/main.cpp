@@ -555,7 +555,8 @@ static int cmdSubscribe(omnibinder::OmniRuntime& runtime, const char* topic_name
             fflush(stdout);
         };
 
-    int ret = runtime.subscribeTopic(name, expected_hash, on_msg, on_err);
+    int ret = runtime.subscribeTopic(name, expected_hash,
+        omnibinder::TopicCallbackMode::OnChange, on_msg, on_err);
     if (ret != 0) {
         fprintf(stderr, "Error: Failed to subscribe topic '%s': %s\n", topic_name,
                 omnibinder::errorCodeToString(static_cast<omnibinder::ErrorCode>(ret)));

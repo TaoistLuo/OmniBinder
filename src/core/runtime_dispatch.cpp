@@ -366,13 +366,16 @@ bool OmniRuntime::Impl::dispatchBroadcastMessage(const Message& msg,
                                                  const std::string& host_id,
                                                  const std::string& instance_id) {
     uint32_t topic_id = 0;
+    uint64_t epoch = 0;
+    uint64_t seq = 0;
     Buffer data;
-    if (!decodeBroadcastPayload(msg, topic_id, data)) {
+    if (!decodeBroadcastPayload(msg, topic_id, epoch, seq, data)) {
         return false;
     }
     emitDiagEvent(DIAG_EVENT_BROADCAST, msg);
     // 空发布者身份（防御路径）退化为空选择器：匹配任意发布者，与旧全量分发等价
-    topic_runtime_.dispatchFrom(publisher_service, host_id, instance_id, topic_id, data);
+    topic_runtime_.dispatchFrom(publisher_service, host_id, instance_id, topic_id,
+                                epoch, seq, data);
     return true;
 }
 
@@ -602,7 +605,7 @@ InvokeDispatchResult OmniRuntime::Impl::dispatchDiagInvoke(const char* service_n
         std::string diag_topic = "__diag__" + std::string(service_name);
         uint32_t tid = topic_runtime_.getTopicId(diag_topic);
         if (tid == 0) {
-            int pub_ret = publishTopicInternal(diag_topic, 0);
+            int pub_ret = publishTopicInternal(diag_topic, 0, 0);
             if (pub_ret != 0) {
                 result.status = InvokeDispatchStatus::INVOKE_FAILED;
                 result.error_code = pub_ret;

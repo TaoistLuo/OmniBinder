@@ -58,11 +58,13 @@ bool decodeSubscribeBroadcastPayload(const Message& msg, uint32_t& topic_id,
     return buf.tryReadUint32(topic_id) && buf.tryReadString(topic_name);
 }
 
-bool decodeBroadcastPayload(const Message& msg, uint32_t& topic_id, Buffer& payload) {
+bool decodeBroadcastPayload(const Message& msg, uint32_t& topic_id,
+                            uint64_t& epoch, uint64_t& seq, Buffer& payload) {
     BufferView buf(msg.payload.data(), msg.payload.size());
     uint32_t payload_len = 0;
-    if (!buf.tryReadUint32(topic_id) || !buf.tryReadUint32(payload_len)
-        || buf.remaining() < payload_len) {
+    if (!buf.tryReadUint32(topic_id) || !buf.tryReadUint64(epoch)
+        || !buf.tryReadUint64(seq) || !buf.tryReadUint32(payload_len)
+        || buf.remaining() != payload_len) {
         return false;
     }
     payload.clear();

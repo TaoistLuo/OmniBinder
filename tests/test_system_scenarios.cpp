@@ -145,7 +145,7 @@ public:
         iface_.name = name;
         iface_.methods.push_back(MethodInfo(TOPIC_INST_METHOD_ECHO, "Echo"));
         // start() 激活阶段统一发布，避免测试线程提前驱动 runtime
-        declarePublishedTopic(TOPIC_INST_NAME, 0x1234u);
+        declarePublishedTopic(TOPIC_INST_NAME, 0x1234u, 0);
     }
     const InterfaceInfo& interfaceInfo() const override { return iface_; }
 
@@ -283,6 +283,7 @@ TEST_F(TopicInstanceScenario, ServiceLevelReceivesAllInstancesAndSource) {
     std::atomic<bool> source_ok(true);
     int ret = sub.subscribeTopic(
         TopicSubscriptionSelector::service("TopicInstService"), TOPIC_INST_NAME, 0,
+        TopicCallbackMode::EveryFrame,
         [&count_a, &count_b, &source_ok, &h1, &h2](
             const std::string& host_id, const std::string& instance_id,
             uint32_t, const Buffer&) {
@@ -331,7 +332,7 @@ TEST_F(TopicInstanceScenario, InstanceLevelReceivesOnlySelectedInstance) {
     std::atomic<int> count_b(0);
     int ret = sub.subscribeTopic(
         TopicSubscriptionSelector::instance("TopicInstService", "dev-a"),
-        TOPIC_INST_NAME, 0,
+        TOPIC_INST_NAME, 0, TopicCallbackMode::EveryFrame,
         [&count_a, &count_b](const std::string&, const std::string& instance_id,
                              uint32_t, const Buffer&) {
             if (instance_id == "dev-a") {
@@ -374,6 +375,7 @@ TEST_F(TopicInstanceScenario, DifferentServicesWithSameTopicDoNotCollide) {
     std::atomic<int> count_y(0);
     int ret = sub.subscribeTopic(
         TopicSubscriptionSelector::service("TopicInstSvcX"), TOPIC_INST_NAME, 0,
+        TopicCallbackMode::EveryFrame,
         [&count_x, &count_y](const std::string&, const std::string& instance_id,
                              uint32_t, const Buffer&) {
             if (instance_id == "x") {
@@ -408,7 +410,7 @@ TEST_F(TopicInstanceScenario, SubscriptionWithoutPublisherSelectorMatchesAnyPubl
     ASSERT_TRUE(waitReady(sub));
 
     std::atomic<int> received(0);
-    int ret = sub.subscribeTopic(TOPIC_INST_NAME,
+    int ret = sub.subscribeTopic(TOPIC_INST_NAME, TopicCallbackMode::EveryFrame,
         [&received](uint32_t, const Buffer&) { received++; }, nullptr);
     ASSERT_EQ(ret, 0);
 
@@ -447,7 +449,7 @@ public:
         iface_.interface_id = SCEN_IFACE_ID;
         iface_.name = SCEN_SERVICE_NAME;
         iface_.methods.push_back(MethodInfo(SCEN_METHOD_ECHO, "EchoInstance"));
-        declarePublishedTopic(SCEN_TOPIC_NAME, 0);
+        declarePublishedTopic(SCEN_TOPIC_NAME, 0, 0);
     }
     const InterfaceInfo& interfaceInfo() const override { return iface_; }
 
@@ -638,6 +640,7 @@ TEST_F(SystemScenarioTest, SingleBoardTwoInstancesDistinctShmAndTopicSources) {
     const std::string host_b = b.host_id;
     int sub_ret = rt.subscribeTopic(
         TopicSubscriptionSelector::service(SCEN_SERVICE_NAME), SCEN_TOPIC_NAME, 0,
+        TopicCallbackMode::EveryFrame,
         [&seen_a, &seen_b, &source_ok, &host_a, &host_b](
             const std::string& host_id, const std::string& instance_id,
             uint32_t, const Buffer&) {

@@ -143,28 +143,32 @@ int OmniRuntime::unwatchServices(uint64_t watch_id) {
     return impl_->unwatchServices(watch_id);
 }
 
-int OmniRuntime::publishTopic(const std::string& topic, uint32_t idl_hash) {
-    return impl_->publishTopic(topic, idl_hash);
+int OmniRuntime::publishTopic(const std::string& topic, uint32_t idl_hash,
+                              uint32_t period_ms) {
+    return impl_->publishTopic(topic, idl_hash, period_ms);
 }
 int OmniRuntime::broadcast(uint32_t topic_id, const Buffer& data) {
     return impl_->broadcast(topic_id, data);
 }
-int OmniRuntime::subscribeTopic(const std::string& topic, const TopicCallback& on_msg,
+int OmniRuntime::subscribeTopic(const std::string& topic, TopicCallbackMode mode,
+                                 const TopicCallback& on_msg,
                                  const TopicErrorCallback& on_err) {
-    return impl_->subscribeTopic(topic, 0, on_msg, on_err);
+    return impl_->subscribeTopic(topic, 0, mode, on_msg, on_err);
 }
 int OmniRuntime::subscribeTopic(const std::string& topic, uint32_t expected_idl_hash,
-                                 const TopicCallback& on_msg, const TopicErrorCallback& on_err) {
-    return impl_->subscribeTopic(topic, expected_idl_hash, on_msg, on_err);
+                                 TopicCallbackMode mode, const TopicCallback& on_msg,
+                                 const TopicErrorCallback& on_err) {
+    return impl_->subscribeTopic(topic, expected_idl_hash, mode, on_msg, on_err);
 }
 int OmniRuntime::unsubscribeTopic(const std::string& topic) {
     return impl_->unsubscribeTopic(topic);
 }
 int OmniRuntime::subscribeTopic(const TopicSubscriptionSelector& selector,
                                 const std::string& topic, uint32_t expected_idl_hash,
+                                TopicCallbackMode mode,
                                 const TopicSourceCallback& on_msg,
                                 const TopicErrorCallback& on_err) {
-    return impl_->subscribeTopic(selector, topic, expected_idl_hash, on_msg, on_err);
+    return impl_->subscribeTopic(selector, topic, expected_idl_hash, mode, on_msg, on_err);
 }
 int OmniRuntime::unsubscribeTopic(const TopicSubscriptionSelector& selector,
                                   const std::string& topic) {
@@ -223,6 +227,7 @@ OmniRuntime::Impl::Impl()
     , control_ack_pending_(false)
     , sm_incarnation_id_(0)
     , conn_mgr_(NULL)
+    , publish_epoch_counter_(0)
     , register_host_()
     , next_watch_id_(1)
     , reply_send_timeout_ms_(DEFAULT_REPLY_SEND_TIMEOUT)
@@ -274,6 +279,13 @@ void OmniRuntime::Impl::shutdownInternal() {
         }
     }
     services_.clear();
+
+    // 取消全部本地 topic 发布周期定时器并清理快照缓存（约束 3：先摘除定时器）
+    for (std::map<std::string, TopicPublishState>::iterator pit = topic_publishes_.begin();
+         pit != topic_publishes_.end(); ++pit) {
+        cancelTopicPublishTimer(pit->second);
+    }
+    topic_publishes_.clear();
 
     // 先从容器摘除，再执行 onStop：onStop 是用户重入点，可能调用
     // unregisterService/registerService，不能持有本地服务 map 的迭代器（约束 1/2）。

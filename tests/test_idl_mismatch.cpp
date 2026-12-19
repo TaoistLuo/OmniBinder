@@ -53,7 +53,7 @@ static bool recvMsg(TcpConnection& t, Message& msg, int timeout_ms) {
             if (input.size() >= MESSAGE_HEADER_SIZE) {
                 MessageHeader hdr;
                 if (!Message::parseHeader(input.data(), input.size(), hdr)) return false;
-                size_t total = MESSAGE_HEADER_SIZE + hdr.length;
+                size_t total = MESSAGE_HEADER_SIZE + hdr.length + MESSAGE_CRC_SIZE;
                 if (input.size() >= total) {
                     msg.header = hdr;
                     if (hdr.length > 0) msg.payload.assign(input.data() + MESSAGE_HEADER_SIZE, hdr.length);
@@ -472,14 +472,14 @@ TEST_F(IdlMismatchTest, TopicSubscribeWithWrongExpectedHashReturnsMismatch) {
     ASSERT_EQ(pub.registerService(&svc), 0);
     RuntimeThread pub_owner(pub);
     ASSERT_TRUE(waitUntil([&pub]() { return pub.isReady(); }, 100));
-    ASSERT_EQ(pub.publishTopic("HashTopic", SERVER_HASH), 0);
+    ASSERT_EQ(pub.publishTopic("HashTopic", SERVER_HASH, 0), 0);
 
     OmniRuntime sub;
     ASSERT_EQ(sub.init("127.0.0.1", SM_PORT), 0);
     RuntimeThread sub_owner(sub);
     ASSERT_TRUE(waitUntil([&sub]() { return sub.isReady(); }, 100));
     std::atomic<int> hits{0};
-    int ret = sub.subscribeTopic("HashTopic", WRONG_HASH,
+    int ret = sub.subscribeTopic("HashTopic", WRONG_HASH, TopicCallbackMode::EveryFrame,
         [&hits](uint32_t, const Buffer&) { hits++; },
         nullptr);
     EXPECT_EQ(ret, static_cast<int>(ErrorCode::ERR_IDL_MISMATCH));
@@ -497,7 +497,7 @@ TEST_F(IdlMismatchTest, TopicPublisherNotifyWrongHashNotifiesError) {
     ASSERT_TRUE(waitUntil([&sub]() { return sub.isReady(); }, 100));
     std::atomic<int> hits{0};
     std::atomic<int> err_code{0};
-    ASSERT_EQ(sub.subscribeTopic("LateHashTopic", SERVER_HASH,
+    ASSERT_EQ(sub.subscribeTopic("LateHashTopic", SERVER_HASH, TopicCallbackMode::EveryFrame,
         [&hits](uint32_t, const Buffer&) { hits++; },
         [&err_code](uint32_t, ErrorCode err, const Buffer&) {
             err_code = static_cast<int>(err);
@@ -509,7 +509,7 @@ TEST_F(IdlMismatchTest, TopicPublisherNotifyWrongHashNotifiesError) {
     ASSERT_EQ(pub.registerService(&svc), 0);
     RuntimeThread pub_owner(pub);
     ASSERT_TRUE(waitUntil([&pub]() { return pub.isReady(); }, 100));
-    ASSERT_EQ(pub.publishTopic("LateHashTopic", WRONG_HASH), 0);
+    ASSERT_EQ(pub.publishTopic("LateHashTopic", WRONG_HASH, 0), 0);
 
     for (int i = 0; i < 250 && err_code.load() == 0; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));

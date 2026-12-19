@@ -47,8 +47,10 @@ namespace omnibinder {
 struct PublishedTopicInfo {
     std::string name;
     uint32_t    idl_hash;
-    PublishedTopicInfo() : idl_hash(0) {}
-    PublishedTopicInfo(const std::string& n, uint32_t h) : name(n), idl_hash(h) {}
+    uint32_t    period_ms;
+    PublishedTopicInfo() : idl_hash(0), period_ms(0) {}
+    PublishedTopicInfo(const std::string& n, uint32_t h, uint32_t period = 0)
+        : name(n), idl_hash(h), period_ms(period) {}
 };
 
 class OmniRuntime;
@@ -98,7 +100,8 @@ public:
     const std::vector<PublishedTopicInfo>& publishedTopics() const { return published_topics_; }
 
 protected:
-    void declarePublishedTopic(const std::string& topic_name, uint32_t idl_hash);
+    void declarePublishedTopic(const std::string& topic_name, uint32_t idl_hash,
+                               uint32_t period_ms);
     virtual int onInvoke(uint32_t method_id, const Buffer& request, Buffer& response) = 0;
     virtual void onStart();
     virtual void onStop();

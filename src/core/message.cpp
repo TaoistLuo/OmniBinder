@@ -1,4 +1,5 @@
 #include "omnibinder/message.h"
+#include "core/crc32c.h"
 #include <cstring>
 #include <limits>
 
@@ -52,13 +53,14 @@ bool Message::serialize(Buffer& output) const {
     }
     // 接收端按"整帧（header + payload）<= MAX_MESSAGE_SIZE"校验，发送侧保持一致，
     // 否则接收端会拒绝本函数产出的合法帧
-    if (payload.size() > MAX_MESSAGE_SIZE - MESSAGE_HEADER_SIZE) {
+    if (payload.size() > MAX_MESSAGE_SIZE - MESSAGE_HEADER_SIZE - MESSAGE_CRC_SIZE) {
         return false;
     }
     // 更新 length 字段
     MessageHeader h = header;
     h.length = static_cast<uint32_t>(payload.size());
 
+    const size_t start = output.writePosition();
     // 写入头部（小端序）
     if (!output.writeUint32(h.magic)
         || !output.writeUint16(h.version)
@@ -75,7 +77,10 @@ bool Message::serialize(Buffer& output) const {
         }
     }
 
-    return true;
+    // 帧尾写入 CRC32C：覆盖头部与载荷全部字节
+    const size_t content_size = output.writePosition() - start;
+    const uint32_t crc = Message::computeFrameCrc(output.data() + start, content_size);
+    return output.writeUint32(crc);
 }
 
 bool Message::serializeInPlace() {
@@ -83,11 +88,12 @@ bool Message::serializeInPlace() {
     if (len > std::numeric_limits<uint32_t>::max()) {
         return false;
     }
-    if (len > MAX_MESSAGE_SIZE - MESSAGE_HEADER_SIZE) {
+    if (len > MAX_MESSAGE_SIZE - MESSAGE_HEADER_SIZE - MESSAGE_CRC_SIZE) {
         return false;
     }
-    payload.reserve(MESSAGE_HEADER_SIZE + len);
-    if (payload.capacity() < MESSAGE_HEADER_SIZE + len) {
+    const size_t total = MESSAGE_HEADER_SIZE + len + MESSAGE_CRC_SIZE;
+    payload.reserve(total);
+    if (payload.capacity() < total) {
         return false;
     }
 
@@ -98,7 +104,10 @@ bool Message::serializeInPlace() {
     putUint16LE(base + 6, header.type);
     putUint32LE(base + 8, header.sequence);
     putUint32LE(base + 12, static_cast<uint32_t>(len));
-    payload.setWritePosition(MESSAGE_HEADER_SIZE + len);
+    const size_t content_size = MESSAGE_HEADER_SIZE + len;
+    const uint32_t crc = crc32c(base, content_size);
+    putUint32LE(base + content_size, crc);
+    payload.setWritePosition(total);
     return true;
 }
 
@@ -129,10 +138,30 @@ bool Message::validateHeader(const MessageHeader& hdr) {
     if (hdr.magic != OMNI_MAGIC) {
         return false;
     }
-    if (hdr.length > MAX_MESSAGE_SIZE - MESSAGE_HEADER_SIZE) {
+    if (hdr.version != OMNI_VERSION) {
+        return false;
+    }
+    if (hdr.length > MAX_MESSAGE_SIZE - MESSAGE_HEADER_SIZE - MESSAGE_CRC_SIZE) {
         return false;
     }
     return true;
+}
+
+uint32_t Message::computeFrameCrc(const uint8_t* frame_data, size_t content_size) {
+    return crc32c(frame_data, content_size);
+}
+
+bool Message::verifyFrameCrc(const uint8_t* frame_data, size_t frame_size) {
+    if (!frame_data || frame_size < MESSAGE_HEADER_SIZE + MESSAGE_CRC_SIZE) {
+        return false;
+    }
+    const size_t content_size = frame_size - MESSAGE_CRC_SIZE;
+    const uint8_t* p = frame_data + content_size;
+    const uint32_t expected = static_cast<uint32_t>(p[0])
+                            | (static_cast<uint32_t>(p[1]) << 8)
+                            | (static_cast<uint32_t>(p[2]) << 16)
+                            | (static_cast<uint32_t>(p[3]) << 24);
+    return crc32c(frame_data, content_size) == expected;
 }
 
 FrameStatus tryExtractFrame(const uint8_t* data, size_t avail,
@@ -146,11 +175,14 @@ FrameStatus tryExtractFrame(const uint8_t* data, size_t avail,
     if (!Message::validateHeader(header)) {
         return FrameStatus::Corrupt;
     }
-    size_t total = MESSAGE_HEADER_SIZE + header.length;
+    size_t total = MESSAGE_HEADER_SIZE + header.length + MESSAGE_CRC_SIZE;
     if (avail < total) {
         return FrameStatus::NeedMore;
     }
     frame_size = total;
+    if (!Message::verifyFrameCrc(data, total)) {
+        return FrameStatus::BadCrc;
+    }
     return FrameStatus::Complete;
 }
 

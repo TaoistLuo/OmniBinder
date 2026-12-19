@@ -396,9 +396,9 @@ int main(int argc, char* argv[]) {
     common_StatusResponse_destroy(&resp);
 
     /* 订阅普通广播话题：这是客户端订阅服务发布的消息，不是向服务注册业务回调。 */
-    demo_SensorService_proxy_subscribe_sensor_update(&proxy, on_sensor_update, NULL);
+    demo_SensorService_proxy_subscribe_sensor_update(&proxy, OMNI_TOPIC_CALLBACK_ON_CHANGE, on_sensor_update, NULL);
     /* 订阅异步结果话题：服务端通过 topic 回推异步任务结果。 */
-    demo_SensorService_proxy_subscribe_async_result_ready(&proxy, on_async_result, NULL);
+    demo_SensorService_proxy_subscribe_async_result_ready(&proxy, OMNI_TOPIC_CALLBACK_ON_CHANGE, on_async_result, NULL);
     /* 数据面连接断开回调：感知已连接服务异常退出，不是向服务注册业务回调。 */
     demo_SensorService_proxy_on_service_died(&proxy, on_service_died, NULL);
 

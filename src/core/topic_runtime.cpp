@@ -7,6 +7,26 @@
 
 namespace omnibinder {
 
+namespace {
+
+std::string sourceStateKey(const std::string& publisher_service,
+                           const std::string& instance_id) {
+    std::ostringstream os;
+    os << publisher_service.size() << '|' << publisher_service << '|'
+       << instance_id.size() << '|' << instance_id;
+    return os.str();
+}
+
+// 回绕安全的序列号比较：candidate 比 last 新
+bool seqIsNewer(uint64_t candidate, uint64_t last) {
+    if (candidate == last) {
+        return false;
+    }
+    return (candidate - last) < 0x8000000000000000ULL;
+}
+
+} // namespace
+
 std::string TopicRuntime::SubscriptionSelector::key() const
 {
     std::ostringstream os;
@@ -105,12 +125,14 @@ TopicRuntime::eraseTopicIfUnused(std::map<uint32_t, TopicState>::iterator it) {
 void TopicRuntime::rememberSubscription(const std::string& topic_name,
                                         const SubscriptionSelector& selector,
                                         const TopicSourceCallback& callback,
-                                        uint32_t expected_idl_hash) {
+                                        uint32_t expected_idl_hash,
+                                        TopicCallbackMode mode) {
     TopicState& state = ensureTopic(fnv1a_32(topic_name), topic_name);
     Subscription& sub = ensureSubscription(state, selector);
     sub.source_callback = callback;
     sub.has_source_callback = true;
     sub.expected_idl_hash = expected_idl_hash;
+    sub.mode = mode;
 }
 
 void TopicRuntime::forgetSubscription(const std::string& topic_name,
@@ -333,22 +355,50 @@ uint32_t TopicRuntime::getTopicId(const std::string& name) const {
 void TopicRuntime::dispatchFrom(const std::string& publisher_service,
                                 const std::string& host_id,
                                 const std::string& instance_id,
-                                uint32_t topic_id, const Buffer& data) const {
+                                uint32_t topic_id, uint64_t epoch, uint64_t seq,
+                                const Buffer& data) const {
     std::map<uint32_t, TopicState>::const_iterator it = topics_.find(topic_id);
     if (it == topics_.end()) {
         return;
     }
+    const TopicState& state = it->second;
+
+    // 按发布者逻辑身份隔离 seq/epoch；host_id 仅为端点元数据，不参与身份键
+    const std::string source_key = sourceStateKey(publisher_service, instance_id);
 
     // 先拷贝匹配回调再调用：回调内可能 unsubscribeTopic → forgetSubscription（约束 2）
     std::vector<TopicSourceCallback> source_callbacks;
-    for (size_t i = 0; i < it->second.subscriptions.size(); ++i) {
-        const Subscription& sub = it->second.subscriptions[i];
+    for (size_t i = 0; i < state.subscriptions.size(); ++i) {
+        const Subscription& sub = state.subscriptions[i];
         if (!sub.selector.matches(publisher_service, host_id, instance_id)) {
             continue;
         }
-        if (sub.has_source_callback && sub.source_callback) {
-            source_callbacks.push_back(sub.source_callback);
+        if (!sub.has_source_callback || !sub.source_callback) {
+            continue;
         }
+
+        // 每条订阅独立维护来源版本：后订阅者在收到本周期最新帧时也应被唤醒
+        SourceState& source = sub.source_states[source_key];
+        bool is_duplicate = false;
+        if (!source.has_value || source.epoch != epoch) {
+            // 首次收到或发布端重新激活（epoch 变化）：视为新样本并重置版本基线
+            source.has_value = true;
+            source.epoch = epoch;
+            source.last_seq = seq;
+        } else if (seqIsNewer(seq, source.last_seq)) {
+            source.last_seq = seq;
+        } else if (seq == source.last_seq) {
+            is_duplicate = true;
+        } else {
+            // 旧版本（乱序/延迟到达）：绝不回调，防止状态回退
+            continue;
+        }
+
+        // 同 seq 周期重发：EveryFrame 回调，OnChange 仅刷新状态不回调
+        if (is_duplicate && sub.mode != TopicCallbackMode::EveryFrame) {
+            continue;
+        }
+        source_callbacks.push_back(sub.source_callback);
     }
     for (size_t i = 0; i < source_callbacks.size(); ++i) {
         source_callbacks[i](host_id, instance_id, topic_id, data);
@@ -412,6 +462,19 @@ std::map<std::string, std::string> TopicRuntime::publishedTopicOwners() const {
         }
     }
     return result;
+}
+
+bool TopicRuntime::findPublishedTopic(uint32_t topic_id, std::string& topic_name,
+                                      std::string& owner_service,
+                                      uint32_t& idl_hash) const {
+    std::map<uint32_t, TopicState>::const_iterator it = topics_.find(topic_id);
+    if (it == topics_.end() || !it->second.published || it->second.name.empty()) {
+        return false;
+    }
+    topic_name = it->second.name;
+    owner_service = it->second.owner_service;
+    idl_hash = it->second.published_hash;
+    return true;
 }
 
 std::map<std::string, uint32_t> TopicRuntime::publishedTopicHashes() const {

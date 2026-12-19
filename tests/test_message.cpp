@@ -10,7 +10,8 @@ TEST(MessageTest, SerializeDeserialize) {
 
     Buffer output;
     ASSERT_TRUE(msg.serialize(output));
-    EXPECT_EQ(output.size(), MESSAGE_HEADER_SIZE + msg.payload.size());
+    EXPECT_EQ(output.size(), MESSAGE_HEADER_SIZE + msg.payload.size() + MESSAGE_CRC_SIZE);
+    EXPECT_TRUE(Message::verifyFrameCrc(output.data(), output.size()));
 
     MessageHeader hdr;
     ASSERT_TRUE(Message::parseHeader(output.data(), output.size(), hdr));
@@ -37,7 +38,7 @@ TEST(MessageTest, DeclaredPayloadMustFitAvailableFrame) {
     MessageHeader header;
     ASSERT_TRUE(Message::parseHeader(serialized.data(), serialized.size(), header));
     ASSERT_TRUE(Message::validateHeader(header));
-    EXPECT_GT(MESSAGE_HEADER_SIZE + static_cast<size_t>(header.length),
+    EXPECT_GT(MESSAGE_HEADER_SIZE + static_cast<size_t>(header.length) + MESSAGE_CRC_SIZE,
               serialized.size());
 
     // 生产分帧路径必须把"声明长度超出可用字节"判为 NeedMore（等待更多数据）
@@ -57,6 +58,81 @@ TEST(MessageTest, DeclaredPayloadMustFitAvailableFrame) {
     MessageHeader corrupt_header;
     EXPECT_EQ(tryExtractFrame(corrupt.data(), corrupt.size(), corrupt_header, frame_size),
               FrameStatus::Corrupt);
+}
+
+TEST(MessageTest, Crc32cStandardCheckVector) {
+    const char* text = "123456789";
+    EXPECT_EQ(Message::computeFrameCrc(reinterpret_cast<const uint8_t*>(text), 9),
+              0xE3069283u);
+}
+
+TEST(MessageTest, FrameCrcTrailerDetectsCorruptionInHeaderAndPayload) {
+    Message msg(MessageType::MSG_INVOKE, 123);
+    ASSERT_TRUE(msg.payload.writeUint32(0x11223344u));
+    ASSERT_TRUE(msg.payload.writeString("payload"));
+    Buffer wire;
+    ASSERT_TRUE(msg.serialize(wire));
+    ASSERT_EQ(wire.size(), MESSAGE_HEADER_SIZE + msg.payload.size() + MESSAGE_CRC_SIZE);
+    EXPECT_TRUE(Message::verifyFrameCrc(wire.data(), wire.size()));
+
+    // Every protected region must be covered by the trailing CRC.
+    const size_t positions[] = {
+        0,   // magic
+        4,   // version
+        6,   // type
+        8,   // sequence
+        12,  // length
+        MESSAGE_HEADER_SIZE,          // payload first byte
+        wire.size() - MESSAGE_CRC_SIZE - 1, // payload last byte
+        wire.size() - MESSAGE_CRC_SIZE,     // CRC trailer itself
+        wire.size() - 1
+    };
+    for (size_t i = 0; i < sizeof(positions) / sizeof(positions[0]); ++i) {
+        Buffer corrupted;
+        ASSERT_TRUE(corrupted.writeRaw(wire.data(), wire.size()));
+        corrupted.mutableData()[positions[i]] ^= 0x01u;
+        EXPECT_FALSE(Message::verifyFrameCrc(corrupted.data(), corrupted.size()))
+            << "corruption at byte " << positions[i] << " not detected";
+    }
+
+    // Truncated frame and invalid version are rejected.
+    EXPECT_FALSE(Message::verifyFrameCrc(wire.data(), wire.size() - 1));
+    Buffer bad_version;
+    ASSERT_TRUE(bad_version.writeRaw(wire.data(), wire.size()));
+    bad_version.mutableData()[4] = 0x01;
+    bad_version.mutableData()[5] = 0x00;
+    MessageHeader header;
+    ASSERT_TRUE(Message::parseHeader(bad_version.data(), bad_version.size(), header));
+    EXPECT_FALSE(Message::validateHeader(header));
+
+    // Frame extraction reports CRC corruption with the complete frame size so a
+    // stream reader can skip the damaged frame and continue with the next one.
+    Buffer bit_flipped;
+    ASSERT_TRUE(bit_flipped.writeRaw(wire.data(), wire.size()));
+    bit_flipped.mutableData()[MESSAGE_HEADER_SIZE + 1] ^= 0x80u;
+    MessageHeader extracted;
+    size_t frame_size = 0;
+    EXPECT_EQ(tryExtractFrame(bit_flipped.data(), bit_flipped.size(),
+                              extracted, frame_size),
+              FrameStatus::BadCrc);
+    EXPECT_EQ(frame_size, wire.size());
+    EXPECT_EQ(tryExtractFrame(bit_flipped.data(), wire.size() - 1,
+                              extracted, frame_size),
+              FrameStatus::NeedMore);
+}
+
+TEST(MessageTest, SerializeInPlaceAppendsValidCrcTrailer) {
+    Message msg(MessageType::MSG_BROADCAST, 0);
+    ASSERT_TRUE(msg.payload.writeUint32(0xAABBCCDDu));
+    ASSERT_TRUE(msg.payload.writeString("state"));
+    const size_t payload_size = msg.payload.size();
+    ASSERT_TRUE(msg.serializeInPlace());
+    EXPECT_EQ(msg.payload.size(), MESSAGE_HEADER_SIZE + payload_size + MESSAGE_CRC_SIZE);
+    EXPECT_TRUE(Message::verifyFrameCrc(msg.payload.data(), msg.payload.size()));
+    MessageHeader header;
+    ASSERT_TRUE(Message::parseHeader(msg.payload.data(), msg.payload.size(), header));
+    EXPECT_TRUE(Message::validateHeader(header));
+    EXPECT_EQ(header.length, payload_size);
 }
 
 TEST(MessageTest, ServiceInfoSerializeDeserialize) {

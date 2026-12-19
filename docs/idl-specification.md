@@ -323,8 +323,8 @@ service <名称> {
     // 无返回值方法（单向调用）
     void <方法名>(<参数类型> <参数名>);
 
-    // 声明发布的话题
-    publishes <话题名>;
+    // 声明发布的话题（period 可选，单位毫秒；省略或 0 表示只发一次）
+    publishes <话题名> [period <周期毫秒数>];
 }
 ```
 
@@ -339,20 +339,28 @@ service SensorService {
     // 单向调用（无返回值）
     void ResetSensor(int32 sensor_id);
 
-    // 声明发布的话题
-    publishes SensorUpdate;
+    // 声明发布的话题：SensorUpdate 每 100ms 周期刷新最新快照；SystemAlert 只发一次
+    publishes SensorUpdate period 100;
     publishes SystemAlert;
 }
 ```
 
-### 7.3 方法规则
+### 7.3 周期发布说明
+
+- `publishes <话题名> period <N>;` 中 `N` 为非负十进制整数（单位 ms，最大 `4294967295`）。
+- `N == 0` 或省略 `period`：只发一次——应用每次调用广播立即发送一帧并递增样本 `seq`，不做周期重发。
+- `N > 0`：应用调用广播时更新最新快照缓存、递增 `seq` 并立即发送，同时把周期定时器重置为从本次调用起算 `N` 毫秒；应用静默一个周期后由 owner event-loop 定时器重发同一份缓存快照，`seq` 不变，之后每 `N` 毫秒继续刷新。
+- 周期属于发布策略，不参与 IDL 兼容性哈希；修改周期不需要重建协议布局。
+- 广播为 latest-only 语义：payload 应是完整的最新状态快照，而不是增量补丁或逐条事件。
+
+### 7.4 方法规则
 
 - 每个方法最多一个参数（如需多个参数，定义一个 struct 包装）
 - 返回类型可以是 `void`（单向调用，不等待响应）
 - 返回类型可以是基础类型或自定义 struct
 - 参数类型可以是基础类型或自定义 struct
 
-### 7.4 生成的 C++ 代码 — Stub（服务端骨架）
+### 7.5 生成的 C++ 代码 — Stub（服务端骨架）
 
 ```cpp
 namespace demo {
@@ -389,7 +397,7 @@ protected:
 > runtime 在 `start()` 连接 SM 成功后统一发布。业务只需 `registerService()`，
 > 不需要也不应再调用 `Publish<主题>()`。`Broadcast<主题>(msg)` 仍用于发送具体消息。
 
-### 7.5 生成的 C++ 代码 — Proxy（客户端代理）
+### 7.6 生成的 C++ 代码 — Proxy（客户端代理）
 
 ```cpp
 namespace demo {
@@ -446,7 +454,7 @@ public:
 - 生成的序列化代码会检查每一步 `Buffer::writeXxx()` 的返回值，而不是假设写入永远成功
 - `omni-cli call` 是诊断工具，当前仍走同步 `invoke(...)` 路径；它显示的空响应不等同于生成 C++ Proxy 的 one-way 调用契约
 
-### 7.6 生成的 C 代码
+### 7.7 生成的 C 代码
 
 `omni_impl` 是 `omnibinder_c.h` 提供的标记宏，展开为 `void`。生成头文件用
 `omni_impl` 声明 `<pkg>_<Service>_impl_*()`，业务在 `.c` 中实现这些函数体；
@@ -581,7 +589,7 @@ uint32_t fnv1a_32(const char* str) {
 - C++：话题常量 `<Topic>::TOPIC_IDL_HASH`；方法哈希由 `MethodInfo.idl_hash` 携带
 - C：`<pkg>_<Topic>_TOPIC_IDL_HASH`、`<pkg>_<Service>_METHOD_<SNAKE_UPPER>_IDL_HASH` 宏；`<pkg>_<Service>_stub_create()` 会自动绑定业务实现的 `<pkg>_<Service>_impl_*()`，并通过 `omni_service_add_method_ex()` 把方法哈希一并注册到运行时
 
-> 因此重命名字段不会触发 `ERR_IDL_MISMATCH`；改变字段类型、字段数量/顺序或任意层级嵌套类型的布局会触发。
+> 因此重命名字段不会触发 `ERR_IDL_MISMATCH`；改变字段类型、字段数量/顺序或任意层级嵌套类型的布局会触发。`publishes` 的 `period` 只影响发布调度，不参与哈希。
 
 ## 10. 完整 IDL 示例
 

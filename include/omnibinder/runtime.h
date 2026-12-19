@@ -78,6 +78,14 @@ typedef std::function<void(const Buffer& data)> DiagEventCallback;
  * @note  在 owner 线程执行；必须短小、非阻塞、不得抛异常。 */
 typedef std::function<void()> LoopTickCallback;
 
+/* @brief 话题订阅回调模式
+ * @note  EveryFrame：每收到一帧都回调（含同 seq 周期重发）；
+ *        OnChange：仅 epoch 变化或 seq 更新时回调，同 seq 重发只刷新活跃状态。 */
+enum class TopicCallbackMode : uint8_t {
+    EveryFrame = 0,
+    OnChange   = 1
+};
+
 /* @brief 话题消息回调（携带来源实例身份，决策 D5）
  * @details 服务级与实例级订阅共用本回调类型：收到消息时回传发布者的 host_id 与
  *          instance_id，订阅方据此区分数据来自哪个实例，无需改动消息 payload。 */
@@ -250,30 +258,36 @@ public:
     /* @brief 向 ServiceManager 声明 topic 发布
      * @param[in]  topic_name topic 名称
      * @param[in]  idl_hash   发布者 topic IDL 哈希（由 omni-idlc 生成；0 表示不声明）
+     * @param[in]  period_ms  周期刷新间隔（ms）；0 表示每次应用调用只立即发送一次，
+     *                        大于 0 表示应用调用后按周期重发最新缓存（不递增 seq）
      * @return 0 成功，<0 失败
      * @note   声明后其他服务可通过 queryPublishedTopics 发现此 topic；
      *         订阅者声明了期望哈希时，ServiceManager 会将本哈希转发给订阅者，
-     *         哈希不一致会导致订阅失败（ERR_IDL_MISMATCH）且不投递数据 */
-    int publishTopic(const std::string& topic_name, uint32_t idl_hash = 0);
+     *         哈希不一致会导致订阅失败（ERR_IDL_MISMATCH）且不投递数据；
+     *         周期不参与 IDL 兼容性哈希 */
+    int publishTopic(const std::string& topic_name, uint32_t idl_hash, uint32_t period_ms);
 
     /* @brief 订阅指定 topic（控制面注册 + 数据面接收）
      * @param[in]  topic_name topic 名称
+     * @param[in]  mode       回调模式（EveryFrame / OnChange）
      * @param[in]  on_msg    消息回调（在 owner event-loop 线程执行）
      * @param[in]  on_err    错误回调（可选，topic 不存在或发布者离线时触发）
      * @return 0 成功，<0 失败
      * @note   回调在 owner event-loop 线程执行，应避免长时间阻塞 */
-    int subscribeTopic(const std::string& topic_name, const TopicCallback& on_msg,
-                       const TopicErrorCallback& on_err);
+    int subscribeTopic(const std::string& topic_name, TopicCallbackMode mode,
+                       const TopicCallback& on_msg, const TopicErrorCallback& on_err);
 
     /* @brief 订阅指定 topic（携带期望 IDL 哈希，控制面注册 + 数据面接收）
      * @param[in]  topic_name         topic 名称
      * @param[in]  expected_idl_hash  订阅者期望的 topic IDL 哈希（由 omni-idlc 生成；0 表示不校验）
+     * @param[in]  mode               回调模式（EveryFrame / OnChange）
      * @param[in]  on_msg             消息回调（在 owner event-loop 线程执行）
      * @param[in]  on_err             错误回调（发布者哈希不匹配时收到 ERR_IDL_MISMATCH）
      * @return 0 成功，<0 失败；发布者哈希与期望不一致时返回 ERR_IDL_MISMATCH
      * @note   发布者尚未上线时订阅成功，待发布者通知到达后校验；不匹配则经 on_err 通知且不投递数据 */
     int subscribeTopic(const std::string& topic_name, uint32_t expected_idl_hash,
-                       const TopicCallback& on_msg, const TopicErrorCallback& on_err);
+                       TopicCallbackMode mode, const TopicCallback& on_msg,
+                       const TopicErrorCallback& on_err);
 
     /* @brief 取消 topic 订阅
      * @param[in]  topic_name topic 名称
@@ -284,6 +298,7 @@ public:
      * @param[in]  selector          订阅选择器（服务级或实例级）
      * @param[in]  topic_name        topic 名称
      * @param[in]  expected_idl_hash 订阅者期望的 topic IDL 哈希（0 表示不校验）
+     * @param[in]  mode              回调模式（EveryFrame / OnChange）
      * @param[in]  on_msg            消息回调（携带发布者 host_id + instance_id；host_id 为端点元数据）
      * @param[in]  on_err            错误回调（可选）
      * @return 0 成功，<0 失败；发布者哈希与期望不一致时返回 ERR_IDL_MISMATCH
@@ -292,6 +307,7 @@ public:
      *         同一运行时对同一 (选择器, topic) 重复订阅为追加，可分别订阅多个实例。 */
     int subscribeTopic(const TopicSubscriptionSelector& selector,
                        const std::string& topic_name, uint32_t expected_idl_hash,
+                       TopicCallbackMode mode,
                        const TopicSourceCallback& on_msg, const TopicErrorCallback& on_err);
 
     /* @brief 按选择器取消 topic 订阅（与 subscribeTopic 选择器一一对应）
@@ -457,11 +473,13 @@ public:
 
     // 话题广播（数据面直连，不经过 SM）
 
-    /* @brief 广播消息到指定 topic 的所有订阅者
+    /* @brief 广播最新状态快照到指定 topic 的所有订阅者
      * @param[in]  topic_id topic ID（由 fnv1a_32(topic_name) 生成）
-     * @param[in]  data     广播数据
+     * @param[in]  data     完整的最新状态快照
      * @return 0 成功，<0 失败
-     * @note   仅在已 publishTopic 后才能广播 */
+     * @note   仅在已 publishTopic 后才能广播。每次调用立即发送并更新
+     *         缓存、递增样本 seq；若 topic 配置了 period > 0，同时把周期定时器
+     *         重置为从本次调用起算 period_ms。周期到期重发同一份缓存，seq 不变。 */
     int broadcast(uint32_t topic_id, const Buffer& data);
 
     // ============================================================

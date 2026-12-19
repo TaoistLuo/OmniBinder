@@ -2,7 +2,8 @@
  * @file        message.h
  * @brief       协议栈消息定义
  * @details     定义 OmniBinder 通信协议的消息格式，包括 16 字节固定消息头
- *              （magic + version + type + sequence + length）、消息类型枚举
+ *              （magic + version + type + sequence + length）、4 字节帧尾 CRC32C、
+ *              消息类型枚举
  *              （控制通道：注册/发现/服务状态通知/话题；数据通道：RPC 调用/广播），
  *              以及 ServiceInfo/InterfaceInfo 的序列化辅助函数。
  *
@@ -48,7 +49,7 @@ namespace omnibinder {
 // 协议常量
 // ============================================================
 const uint32_t OMNI_MAGIC   = 0x42494E44u;  // "BIND"
-const uint16_t OMNI_VERSION = 0x0001;
+const uint16_t OMNI_VERSION = 0x0002;
 
 // ============================================================
 // 消息类型
@@ -151,12 +152,14 @@ struct MessageHeader {
 #pragma pack(pop)
 
 const size_t MESSAGE_HEADER_SIZE = 16;
+const size_t MESSAGE_CRC_SIZE = 4;        // 帧尾 CRC32C 长度
+const size_t MESSAGE_TRAILER_SIZE = MESSAGE_CRC_SIZE;
 
 static_assert(MESSAGE_HEADER_SIZE == sizeof(MessageHeader),
               "MESSAGE_HEADER_SIZE must equal sizeof(MessageHeader)");
 
 // ============================================================
-// 完整消息（头 + 载荷）
+// 完整消息（头 + 载荷 + 帧尾 CRC32C）
 // ============================================================
 struct Message {
     MessageHeader header;
@@ -184,19 +187,33 @@ struct Message {
 
     /* @brief 验证消息头 */
     static bool validateHeader(const MessageHeader& header);
+
+    /* @brief 计算帧内容 CRC32C（不包含尾部 4 字节自身）
+     * @param[in] frame_data 帧起始地址
+     * @param[in] content_size 被覆盖字节数（消息头 + 载荷）
+     * @return CRC32C 值 */
+    static uint32_t computeFrameCrc(const uint8_t* frame_data, size_t content_size);
+
+    /* @brief 校验完整帧尾部 CRC32C
+     * @param[in] frame_data 帧起始地址（包含尾部 CRC）
+     * @param[in] frame_size 整帧字节数（头 + 载荷 + 4）
+     * @return true 匹配；false 帧过短或校验失败 */
+    static bool verifyFrameCrc(const uint8_t* frame_data, size_t frame_size);
 };
 
 // ============================================================
 // 消息帧提取
 // ============================================================
-enum class FrameStatus { NeedMore, Complete, Corrupt };
+enum class FrameStatus { NeedMore, Complete, Corrupt, BadCrc };
 
 /* @brief 从字节流中提取一个完整消息帧（不推进任何游标）
  * @param[in]  data       缓冲区起始地址
  * @param[in]  avail      当前可读字节数
  * @param[out] header     解析出的消息头
- * @param[out] frame_size 完整帧字节数（仅 Complete 时有效）
- * @return NeedMore 数据不足 / Complete 帧完整 / Corrupt 头部非法 */
+ * @param[out] frame_size 完整帧字节数（Complete/BadCrc 时有效，含尾部 CRC）
+ * @return NeedMore 数据不足 / Complete 帧完整且 CRC 正确 /
+ *         Corrupt 头部非法 / BadCrc 帧边界完整但 CRC 不匹配 */
+
 FrameStatus tryExtractFrame(const uint8_t* data, size_t avail,
                             MessageHeader& header, size_t& frame_size);
 

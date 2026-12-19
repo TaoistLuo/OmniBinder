@@ -452,6 +452,57 @@ TEST(IdlCompilerTest, ParserServiceWithPublishes) {
     ASSERT_EQ(ast.services[0].publishes[1], "PressureUpdate");
 }
 
+TEST(IdlCompilerTest, ParserPublishesPeriodDefaultAndExplicit) {
+    std::string src =
+        "package demo;\n"
+        "topic TemperatureUpdate { int32 value; }\n"
+        "topic PressureUpdate { int32 value; }\n"
+        "service Sensor {\n"
+        "    publishes TemperatureUpdate period 250;\n"
+        "    publishes PressureUpdate;\n"
+        "    publishes TemperatureUpdate0 period 0;\n"
+        "}\n"
+        "topic TemperatureUpdate0 { int32 value; }\n";
+    // Topics must be declared before the service in this grammar? Declarations
+    // are collected globally; keep source simple and valid.
+    src =
+        "package demo;\n"
+        "topic TemperatureUpdate { int32 value; }\n"
+        "topic PressureUpdate { int32 value; }\n"
+        "topic OneShotUpdate { int32 value; }\n"
+        "service Sensor {\n"
+        "    publishes TemperatureUpdate period 250;\n"
+        "    publishes PressureUpdate;\n"
+        "    publishes OneShotUpdate period 0;\n"
+        "}";
+    Lexer lexer(src);
+    Parser parser(lexer);
+    AstFile ast;
+    ASSERT_TRUE(parser.parse(ast));
+    ASSERT_FALSE(parser.hasError());
+    ASSERT_EQ(ast.services.size(), 1u);
+    const ServiceDef& svc = ast.services[0];
+    ASSERT_EQ(svc.publishes.size(), 3u);
+    ASSERT_EQ(svc.publish_periods.size(), 3u);
+    EXPECT_EQ(svc.publish_periods[0], 250u);
+    EXPECT_EQ(svc.publish_periods[1], 0u);
+    EXPECT_EQ(svc.publish_periods[2], 0u);
+}
+
+TEST(IdlCompilerTest, ParserPublishesRejectsInvalidPeriod) {
+    const char* bad_sources[] = {
+        "package demo; topic T { int32 x; } service S { publishes T period ; }",
+        "package demo; topic T { int32 x; } service S { publishes T period 4294967296; }",
+        "package demo; topic T { int32 x; } service S { publishes T period -1; }"
+    };
+    for (size_t i = 0; i < sizeof(bad_sources) / sizeof(bad_sources[0]); ++i) {
+        Lexer lexer(bad_sources[i]);
+        Parser parser(lexer);
+        AstFile ast;
+        EXPECT_FALSE(parser.parse(ast)) << "bad source index " << i;
+    }
+}
+
 TEST(IdlCompilerTest, ParserTopicDefinition) {
     std::string src =
         "topic SensorData {\n"
@@ -1880,4 +1931,46 @@ TEST(IdlCompilerTest, CodegenUsesFullContextForImportedTypeHashes) {
     ASSERT_NE(c_int32, c_int64);
 
     removeTree(dir);
+}
+
+TEST(IdlCompilerTest, CodegenPublishPeriodAndSubscribeMode) {
+    const char* src =
+        "package demo;\n"
+        "topic TemperatureUpdate { int32 value; }\n"
+        "service Sensor {\n"
+        "    void reset();\n"
+        "    publishes TemperatureUpdate period 250;\n"
+        "}";
+    ParseContext ctx;
+    Lexer lexer(src);
+    Parser parser(lexer, ctx, "test.bidl");
+    AstFile ast;
+    ASSERT_TRUE(parser.parse(ast));
+    ASSERT_FALSE(parser.hasError());
+    std::string error;
+    ASSERT_TRUE(validateSemantics(ast, ctx, error)) << error;
+
+    const std::string dir = "/tmp/omni-idlc_test_codegen_period";
+    ensureDir(dir);
+    CppCodeGen cpp_gen;
+    CCodeGen c_gen;
+    ASSERT_TRUE(cpp_gen.generate(ast, dir, "period", ctx));
+    ASSERT_TRUE(c_gen.generate(ast, dir, "period", ctx));
+
+    const std::string cpp_header = readFile(dir + "/period.h");
+    const std::string cpp_source = readFile(dir + "/period.cpp");
+    const std::string c_header = readFile(dir + "/period_c.h");
+    const std::string c_source = readFile(dir + "/period.c");
+    EXPECT_NE(cpp_header.find("SubscribeTemperatureUpdate(omnibinder::TopicCallbackMode mode"),
+              std::string::npos);
+    EXPECT_NE(cpp_source.find("declarePublishedTopic(\"TemperatureUpdate\", s_TemperatureUpdate_topic_idl_hash, 250u);"),
+              std::string::npos);
+    EXPECT_NE(cpp_source.find("s_TemperatureUpdate_topic_idl_hash, mode, "), std::string::npos);
+    EXPECT_NE(cpp_source.find("void SensorProxy::SubscribeTemperatureUpdate(omnibinder::TopicCallbackMode mode"),
+              std::string::npos);
+    EXPECT_NE(c_header.find("omni_topic_callback_mode_t mode"), std::string::npos);
+    EXPECT_NE(c_source.find("omni_service_add_topic(svc, \"TemperatureUpdate\", 0x"),
+              std::string::npos);
+    EXPECT_NE(c_source.find("u, 250u);"), std::string::npos);
+    EXPECT_NE(c_source.find("_TOPIC_IDL_HASH, mode,"), std::string::npos);
 }

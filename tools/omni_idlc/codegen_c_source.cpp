@@ -518,8 +518,10 @@ void CCodeGen::genServiceStubSource(const ServiceDef& svc, const AstFile& ast, s
                 break;
             }
         }
+        const uint32_t period_ms = i < svc.publish_periods.size()
+            ? svc.publish_periods[i] : 0u;
         os << "    omni_service_add_topic(svc, \"" << topic_name << "\", 0x"
-           << std::hex << topic_hash << std::dec << "u);\n";
+           << std::hex << topic_hash << std::dec << "u, " << period_ms << "u);\n";
     }
     os << "    return svc;\n";
     os << "}\n\n";
@@ -871,6 +873,7 @@ static void emitProxySubscribeSource(std::ostream& os, const std::string& topic,
     os << "}\n\n";
 
     os << "int  " << fn_name << "(" << prefix << "_proxy* p,\n";
+    os << "    omni_topic_callback_mode_t mode,\n";
     os << "    void (*callback)(const " << topic_type << "* msg, void* user_data), void* user_data)\n";
     os << "{\n";
     os << "    if (p->_sub_ctx_count >= " << prefix << "_PROXY_MAX_SUBSCRIPTIONS || !p->runtime) return -1;\n";
@@ -882,7 +885,7 @@ static void emitProxySubscribeSource(std::ostream& os, const std::string& topic,
     os << "    ctx->callback = callback;\n";
     os << "    ctx->user_data = user_data;\n";
     os << "    if (omni_runtime_subscribe_topic(p->runtime, \"" << topic << "\", "
-       << pkg << "_" << topic << "_TOPIC_IDL_HASH,\n";
+       << pkg << "_" << topic << "_TOPIC_IDL_HASH, mode,\n";
     os << "        " << prefix << "_" << topic_snake << "_topic_cb, ctx) != 0) {\n";
     os << "        omni_free(ctx);\n";
     os << "        return -1;\n";

@@ -424,8 +424,8 @@ int main() {
     MySensorService service;
     service.setShmConfig(omnibinder::ShmConfig(64 * 1024, 64 * 1024));
     runtime.registerService(&service);
-    runtime.publishTopic("SensorUpdate");
-    runtime.publishTopic("AsyncResultReady");
+    runtime.publishTopic("SensorUpdate", 0, 100);      // 100ms periodic refresh
+    runtime.publishTopic("AsyncResultReady", 0, 0);    // one-shot broadcast
 
     std::thread owner([&runtime]() { runtime.start(); });
     while (running) {

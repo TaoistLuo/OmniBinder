@@ -92,7 +92,7 @@ public:
     void rememberSubscription(const std::string& topic_name,
                               const SubscriptionSelector& selector,
                               const TopicSourceCallback& callback,
-                              uint32_t expected_idl_hash);
+                              uint32_t expected_idl_hash, TopicCallbackMode mode);
     /* @brief 仅移除匹配该选择器的订阅（普通/选择器订阅互不影响） */
     void forgetSubscription(const std::string& topic_name,
                             const SubscriptionSelector& selector);
@@ -121,10 +121,16 @@ public:
     const std::vector<ShmSubscriber>& shmSubscribers(uint32_t topic_id) const;
     void removeTcpSubscriber(uint32_t topic_id, int client_fd);
 
-    /* @brief 按来源实例身份匹配选择器后分发（服务级/实例级过滤） */
+    /* @brief 按来源实例身份匹配选择器后分发（服务级/实例级过滤）
+     * @param[in] epoch 发布者会话代际；变化时重置该来源的 seq 状态
+     * @param[in] seq   样本版本号；只接受更新的 seq，同 seq 仅 EveryFrame 回调 */
     void dispatchFrom(const std::string& publisher_service, const std::string& host_id,
                       const std::string& instance_id, uint32_t topic_id,
-                      const Buffer& data) const;
+                      uint64_t epoch, uint64_t seq, const Buffer& data) const;
+
+    /* @brief 查询本地已发布 topic 的名称/归属，用于 broadcast 反查发布配置 */
+    bool findPublishedTopic(uint32_t topic_id, std::string& topic_name,
+                            std::string& owner_service, uint32_t& idl_hash) const;
 
     std::vector<SubscriptionRecord> subscriptionRecords() const;
     std::vector<MatchedSubscription> matchSubscriptions(const std::string& topic_name,
@@ -141,6 +147,18 @@ public:
 
 private:
     /*
+     * @brief  单个发布者实例在本订阅端的样本版本状态
+     * @note   seq 只在同一 epoch 内比较；epoch 变化表示发布端重新激活/重启。
+     */
+    struct SourceState {
+        uint64_t epoch;
+        uint64_t last_seq;
+        bool     has_value;
+
+        SourceState() : epoch(0), last_seq(0), has_value(false) {}
+    };
+
+    /*
      * @brief 单条订阅状态（选择器 + 回调 + 期望哈希）
      */
     struct Subscription {
@@ -151,10 +169,13 @@ private:
         TopicErrorCallback   error_callback;
         bool                 has_error_callback;
         uint32_t             expected_idl_hash;
+        TopicCallbackMode    mode;
+        // 每条订阅独立记录来源 seq/epoch：后加入的订阅首帧（即使 seq 未变）也可见
+        mutable std::map<std::string, SourceState> source_states;
 
         Subscription()
             : has_source_callback(false), has_error_callback(false),
-              expected_idl_hash(0) {}
+              expected_idl_hash(0), mode(TopicCallbackMode::EveryFrame) {}
     };
 
     /*

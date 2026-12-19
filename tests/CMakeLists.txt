@@ -22,6 +22,32 @@ add_executable(test_message test_message.cpp)
 target_link_libraries(test_message PRIVATE omnibinder_static gtest gtest_main)
 add_test(NAME test_message COMMAND test_message)
 
+add_executable(test_frame_integrity test_frame_integrity.cpp)
+target_include_directories(test_frame_integrity PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/include
+)
+target_link_libraries(test_frame_integrity PRIVATE omnibinder_static gtest gtest_main)
+add_test(NAME test_frame_integrity COMMAND test_frame_integrity)
+
+add_executable(test_topic_runtime test_topic_runtime.cpp)
+target_include_directories(test_topic_runtime PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/include
+)
+target_link_libraries(test_topic_runtime PRIVATE omnibinder_static gtest gtest_main)
+add_test(NAME test_topic_runtime COMMAND test_topic_runtime)
+
+add_executable(test_transport_crc test_transport_crc.cpp)
+target_include_directories(test_transport_crc PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/include
+)
+target_link_libraries(test_transport_crc PRIVATE omnibinder_static gtest gtest_main)
+add_dependencies(test_transport_crc service_manager)
+add_test(NAME test_transport_crc COMMAND test_transport_crc WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+set_tests_properties(test_transport_crc PROPERTIES TIMEOUT 60 RESOURCE_LOCK sm_port_lock)
+
 add_executable(test_error_compatibility test_error_compatibility.cpp)
 target_link_libraries(test_error_compatibility PRIVATE omnibinder_static gtest gtest_main)
 add_test(NAME test_error_compatibility COMMAND test_error_compatibility)

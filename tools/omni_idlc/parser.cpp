@@ -367,8 +367,40 @@ bool Parser::parseService(AstFile& ast) {
         if (current_.type == TOK_PUBLISHES) {
             current_ = lexer_.nextToken();
             Token topic = expect(TOK_IDENTIFIER);
+            uint32_t period_ms = 0;
+            if (!has_error_ && current_.type == TOK_PERIOD) {
+                current_ = lexer_.nextToken();
+                if (current_.type != TOK_NUMBER) {
+                    errorAtCurrent("Expected period milliseconds number after 'period'");
+                    break;
+                }
+                uint64_t value = 0;
+                bool overflow = false;
+                for (size_t i = 0; i < current_.value.size(); ++i) {
+                    const char ch = current_.value[i];
+                    if (ch < '0' || ch > '9') {
+                        overflow = true;
+                        break;
+                    }
+                    value = value * 10u + static_cast<uint64_t>(ch - '0');
+                    if (value > 0xFFFFFFFFull) {
+                        overflow = true;
+                        break;
+                    }
+                }
+                if (overflow) {
+                    char msg[160];
+                    snprintf(msg, sizeof(msg), "period out of uint32 range at line %d:%d",
+                             current_.line, current_.column);
+                    error(msg);
+                    break;
+                }
+                period_ms = static_cast<uint32_t>(value);
+                current_ = lexer_.nextToken();
+            }
             expect(TOK_SEMICOLON);
             svc.publishes.push_back(topic.value);
+            svc.publish_periods.push_back(period_ms);
         } else {
             MethodDef method;
             if (parseMethod(method)) {

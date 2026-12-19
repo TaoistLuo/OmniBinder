@@ -197,14 +197,15 @@ Proxy oneway 方法
 ### 7.1 发布者注册 Topic
 
 ```text
-runtime.publishTopic(topic_name)
-  -> publishTopicInternal(topic_name)
+runtime.publishTopic(topic_name, idl_hash, period_ms)
+  -> publishTopicInternal(topic_name, idl_hash, period_ms)
      - 要求当前 runtime 至少已注册一个本地服务
      - 使用第一个本地服务的 listen host/port/shm_config 构造 publisher ServiceInfo
      - 向 SM 发送 MSG_PUBLISH_TOPIC(topic_name, ServiceInfo)
      - SM handlePublishTopic(): TopicManager::registerPublisher()
      - SM 回复 MSG_PUBLISH_TOPIC_REPLY
      - 本地 TopicRuntime::rememberPublishedTopic(topic_name, topic_id, owner_service)
+     - 登记 TopicPublishState（epoch/period 与最新快照缓存）；应用 broadcast 时立即发送并重置周期定时器
 ```
 
 当前实现不再为普通 topic 单独创建隐藏 publisher listener；它复用本地已注册服务的数据面入口。
@@ -212,8 +213,8 @@ runtime.publishTopic(topic_name)
 ### 7.2 订阅者订阅 Topic
 
 ```text
-runtime.subscribeTopic(topic_name, callback)
-  -> subscribeTopicInternal(topic_name, callback)
+runtime.subscribeTopic(topic_name, mode, callback, on_err)
+  -> subscribeTopicInternal(topic_name, mode, callback, on_err)
      - 向 SM 发送 MSG_SUBSCRIBE_TOPIC(topic_name)（无选择器，mode 0：仅按主题名）
      - SM handleSubscribeTopic(): TopicManager::addSubscriber()
      - 如果 publisher 已存在，SM 发送 MSG_TOPIC_PUBLISHER_NOTIFY 给订阅者
@@ -223,7 +224,7 @@ runtime.subscribeTopic(topic_name, callback)
 按选择器订阅（服务级 / 实例级）走同一消息类型，但在 `topic_name` 后追加订阅选择器：
 
 ```text
-runtime.subscribeTopic(selector, topic_name, expected_idl_hash, on_msg, on_err)
+runtime.subscribeTopic(selector, topic_name, expected_idl_hash, mode, on_msg, on_err)
   -> subscribeSourceTopicInternal(selector, ...)
      - 向 SM 发送 MSG_SUBSCRIBE_TOPIC(topic_name, selector)
        选择器线格式 mode：1=服务级（publisher_service）/ 2=实例级（+ instance_id；host_id 字段兼容保留但不参与匹配）
@@ -232,7 +233,7 @@ runtime.subscribeTopic(selector, topic_name, expected_idl_hash, on_msg, on_err)
      - runtime 收到 reply 后 TopicRuntime::rememberSourceSubscription() + setSourceErrorCallback()
 ```
 
-`MSG_SUBSCRIBE_TOPIC_REPLY` 中可能附带 publisher idl hash；runtime 会与订阅者期望哈希严格校验，不一致时撤销订阅并返回 `ERR_IDL_MISMATCH`。`subscribeTopic(topic_name, ...)`（mode 0）是仅按主题名、匹配任意服务发布的该主题的订阅变体。
+`MSG_SUBSCRIBE_TOPIC_REPLY` 中可能附带 publisher idl hash；runtime 会与订阅者期望哈希严格校验，不一致时撤销订阅并返回 `ERR_IDL_MISMATCH`。`subscribeTopic(topic_name, ...)` 是仅按主题名、匹配任意服务发布的该主题的订阅变体；`mode` 为回调模式 `EveryFrame / OnChange`（线协议选择器 mode 与回调模式为不同概念）。
 
 ### 7.3 订阅者连接发布者
 

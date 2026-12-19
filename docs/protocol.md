@@ -25,6 +25,8 @@ OmniBinder 使用自定义的二进制协议进行通信，所有通信（控制
 |                            (变长)                              |
 |                                                               |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                         CRC32C (4 bytes)                      |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
 ### 2.1 字段说明
@@ -32,13 +34,16 @@ OmniBinder 使用自定义的二进制协议进行通信，所有通信（控制
 | 字段 | 大小 | 说明 |
 |------|------|------|
 | Magic | 4 bytes | 固定值 `0x42494E44`（ASCII "BIND"），用于帧同步 |
-| Version | 2 bytes | 协议版本号，当前为 `0x0001` |
+| Version | 2 bytes | 协议版本号，当前为 `0x0002` |
 | Type | 2 bytes | 消息类型，见下文 |
 | Sequence | 4 bytes | 序列号，用于请求/响应匹配。客户端请求从小整数递增；SM 主动消息（服务状态通知/发布者通知/诊断控制）从 `0x40000000` 起独立分配，避免与客户端等待序列碰撞 |
 | Length | 4 bytes | Payload 长度（字节数） |
 | Payload | N bytes | 消息体，根据 Type 不同有不同结构 |
+| CRC32C | 4 bytes | 帧尾校验值，覆盖 Magic 到 Payload 的全部字节，小端序 |
 
 **字节序**：所有多字节字段使用**小端序（Little Endian）**
+
+**整帧长度限制**：`MESSAGE_HEADER_SIZE + length + MESSAGE_CRC_SIZE <= MAX_MESSAGE_SIZE`（16MB）。
 
 ### 2.2 消息头 C++ 定义
 
@@ -46,7 +51,7 @@ OmniBinder 使用自定义的二进制协议进行通信，所有通信（控制
 namespace omnibinder {
 
 const uint32_t OMNI_MAGIC = 0x42494E44;  // "BIND"
-const uint16_t OMNI_VERSION = 0x0001;
+const uint16_t OMNI_VERSION = 0x0002;
 
 #pragma pack(push, 1)
 struct MessageHeader {
@@ -59,9 +64,18 @@ struct MessageHeader {
 #pragma pack(pop)
 
 const size_t MESSAGE_HEADER_SIZE = 16;
+const size_t MESSAGE_CRC_SIZE = 4;   // 帧尾 CRC32C
 
 } // namespace omnibinder
 ```
+
+### 2.3 帧尾 CRC32C 校验
+
+- 所有消息帧（控制面注册/发现/心跳/watch/诊断、数据面 RPC/会话心跳/广播等，不区分类型）统一携带 4 字节帧尾 CRC32C（Castagnoli）。
+- CRC 覆盖从 `Magic` 到 `Payload` 最后一个字节的全部内容（包含头部 `version/type/sequence/length` 以及 payload），尾部 CRC 自身不参与计算。
+- 接收端顺序：帧头合法性校验 → 收齐整帧 → CRC 校验 → 解析 payload → 业务分发。
+- CRC 不匹配的帧直接丢弃并记录日志，不进入反序列化、不更新任何广播 `epoch/seq` 状态、不触发回调；流式传输下若帧边界仍可信可跳过坏帧继续读取下一帧，头部损坏无法确认帧边界时断开连接重连。
+- CRC 只用于发现偶然的数据错乱（位翻转、共享内存读写异常等），不提供加密或身份认证。
 
 ## 3. 消息类型定义
 
@@ -587,14 +601,19 @@ RPC 侧严格 IDL 校验规则（MSG_INVOKE 的 `idl_hash` 字段）：
 ### 4.16 广播消息（MSG_BROADCAST）
 
 ```
-+------------------+------------------+------------------+
-| topic_id         | payload_len      | payload          |
-| (4 bytes)        | (4 bytes)        | (N bytes)        |
-+------------------+------------------+------------------+
-
-topic_id: 话题的唯一标识（由 IDL 编译器生成的哈希值）
-payload:  广播数据的序列化内容
++---------+---------+---------+----------+-------------------+
+| topic_id| epoch   | seq     | data_len | data              |
+| 4 bytes | 8 bytes | 8 bytes | 4 bytes  | data_len bytes    |
++---------+---------+---------+----------+-------------------+
 ```
+
+- `topic_id`：话题唯一标识（由 IDL 编译器生成的哈希值）。
+- `epoch`：发布者本次发布激活代际，发布激活/重启时变化；订阅端看到 epoch 变化即重置该来源的 seq 基线。
+- `seq`：最新状态样本版本号，每个发布者实例的每个 topic 独立，从 1 开始；应用调用广播更新样本时递增，周期重发同一缓存快照时保持不变。
+- `data_len`：完整状态快照 payload 的字节数。
+- `data`：完整的最新状态快照（latest-only），不是增量补丁或逐条事件。
+
+发布行为：应用调用广播时立即发送一帧；若 topic 配置了 `period_ms > 0`，随后从本次调用时刻起按周期重发缓存快照（同一 seq），并在每次应用调用时重置周期；`period_ms == 0` 仅立即发送一次。订阅端丢弃同 epoch 下旧 seq，同 seq 只回调 `EveryFrame` 订阅，`OnChange` 仅在 epoch 变化或 seq 更新时回调。
 
 ## 5. 序列化规则
 
@@ -927,4 +946,4 @@ effective_timeout = max(requested_timeout, heartbeat_interval * 3)
 
 ### 9.2 版本协商
 
-当前协议版本（v1）不进行连接级版本协商，使用固定版本号。
+当前协议版本为 v2（`0x0002`，加入帧尾 CRC32C 与带 epoch/seq 的广播帧），不进行连接级版本协商，使用固定版本号；版本不一致的帧在帧头校验阶段被拒绝。

@@ -182,6 +182,27 @@ struct HeartbeatState {
 };
 
 /*
+ * @brief  本地发布 topic 的最新快照与周期发送状态
+ * @note   仅 owner 线程访问；latest_payload 为应用层编码后的完整状态快照。
+ */
+struct TopicPublishState {
+    std::string topic_name;
+    std::string owner_service;
+    uint32_t    topic_id;
+    uint32_t    idl_hash;
+    uint32_t    period_ms;
+    uint64_t    epoch;          // 发布激活代际，重新激活/重启后变化
+    uint64_t    seq;            // 样本版本号，仅应用更新样本时递增
+    Buffer      latest_payload;
+    bool        has_payload;
+    uint32_t    timer_id;       // 单次周期刷新定时器 id；0 表示未调度
+
+    TopicPublishState()
+        : topic_id(0), idl_hash(0), period_ms(0), epoch(0), seq(0)
+        , has_payload(false), timer_id(0) {}
+};
+
+/*
  * @brief  单个远端服务的全部本地状态，统一服务缓存/重连配置/心跳状态
  * @note   约束 6：新增每服务状态必须在此统一登记与清理
  */

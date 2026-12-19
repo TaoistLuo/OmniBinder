@@ -82,7 +82,7 @@ int main(int argc, char* argv[]) {
     printf("Echo => code=%d message=%s\n", output.code, output.message);
     common_Output_destroy(&output);
 
-    demo_ExampleService_proxy_subscribe_update(&proxy, on_update, NULL);
+    demo_ExampleService_proxy_subscribe_update(&proxy, OMNI_TOPIC_CALLBACK_ON_CHANGE, on_update, NULL);
     printf("waiting for Update...\n");
 
     while (g_running) {

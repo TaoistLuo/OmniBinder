@@ -71,7 +71,7 @@ bool OmniRuntime::Impl::initDiagDataService() {
         }
         diag_.data_service = service;
     }
-    int ret = publishTopicInternal(name, 0);
+    int ret = publishTopicInternal(name, 0, 0);
     if (ret != 0) {
         if (service) {
             unregisterServiceInternal(service);
@@ -202,6 +202,7 @@ int OmniRuntime::Impl::watchPid(uint32_t pid, const DiagEventCallback& callback)
         if (ret != 0) return ret;
         std::string topic_name = diagDataServiceName(pid);
         ret = subscribeTopicInternal(TopicSubscriptionSelector(), topic_name, 0,
+            TopicCallbackMode::EveryFrame,
             [callback](const std::string&, const std::string&, uint32_t,
                        const Buffer& data) {
                 if (callback) {

@@ -112,12 +112,14 @@ public:
                              uint32_t timeout_ms);
 
     // 话题声明（向 SM 注册发布/订阅关系）
-    int publishTopic(const std::string& topic_name, uint32_t idl_hash);
+    int publishTopic(const std::string& topic_name, uint32_t idl_hash, uint32_t period_ms);
     int subscribeTopic(const std::string& topic_name, uint32_t expected_idl_hash,
-                       const TopicCallback& on_msg, const TopicErrorCallback& on_err);
+                       TopicCallbackMode mode, const TopicCallback& on_msg,
+                       const TopicErrorCallback& on_err);
     int subscribeTopic(const TopicSubscriptionSelector& selector,
                        const std::string& topic_name, uint32_t expected_idl_hash,
-                       const TopicSourceCallback& on_msg, const TopicErrorCallback& on_err);
+                       TopicCallbackMode mode, const TopicSourceCallback& on_msg,
+                       const TopicErrorCallback& on_err);
     int unsubscribeTopic(const std::string& topic_name);
     int unsubscribeTopic(const TopicSubscriptionSelector& selector,
                          const std::string& topic_name);
@@ -230,10 +232,11 @@ private:
     int unwatchServicesInternal(uint64_t watch_id);
     int restoreServiceWatch(uint64_t watch_id);
     void handleServiceWatchNotify(const Message& msg);
-    int publishTopicInternal(const std::string& topic_name, uint32_t idl_hash);
+    int publishTopicInternal(const std::string& topic_name, uint32_t idl_hash,
+                             uint32_t period_ms);
     int publishTopicForService(LocalServiceEntry* entry, const std::string& service_name,
                                const std::string& topic_name, uint32_t idl_hash,
-                               bool allow_pending);
+                               uint32_t period_ms, bool allow_pending);
     int publishDeclaredTopicsForService(const std::string& service_name,
                                         LocalServiceEntry* entry, Service* service,
                                         bool allow_pending);
@@ -241,8 +244,22 @@ private:
     int subscribeTopicInternal(const TopicSubscriptionSelector& selector,
                                const std::string& topic_name,
                                uint32_t expected_idl_hash,
+                               TopicCallbackMode mode,
                                const TopicSourceCallback& cb,
                                const TopicErrorCallback& on_err);
+    // 发布端最新值缓存与周期刷新
+    TopicPublishState* findTopicPublish(const std::string& topic_name);
+    TopicPublishState* findTopicPublishById(uint32_t topic_id);
+    TopicPublishState& ensureTopicPublish(const std::string& topic_name, uint32_t topic_id,
+                                          const std::string& owner_service,
+                                          uint32_t idl_hash, uint32_t period_ms);
+    uint64_t newPublishEpoch();
+    void scheduleTopicPublishTimer(const std::string& topic_name, uint32_t delay_ms);
+    void cancelTopicPublishTimer(TopicPublishState& state);
+    void onTopicPublishTimer(const std::string& topic_name);
+    void removeTopicPublishersByOwner(const std::string& owner_service);
+    int sendBroadcastFrame(uint32_t topic_id, uint64_t epoch, uint64_t seq,
+                           const Buffer& data);
     int unsubscribeTopicInternal(const TopicSubscriptionSelector& selector,
                                  const std::string& topic_name);
     int getStatsInternal(RuntimeStats& stats);
@@ -506,6 +523,9 @@ private:
     // 数据面
     ConnectionManager*  conn_mgr_;
     TopicRuntime        topic_runtime_;
+    // 本地发布 topic 的最新快照、seq/epoch 与周期定时器（owner 线程独占）
+    std::map<std::string, TopicPublishState> topic_publishes_;
+    uint64_t            publish_epoch_counter_;
     std::string         register_host_;
     std::map<std::string, ServiceState>          services_;
     // makeServiceIdentityKey(identity) -> 实例级死亡订阅

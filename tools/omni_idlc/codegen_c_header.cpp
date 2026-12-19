@@ -324,6 +324,7 @@ void CCodeGen::genServiceProxyHeader(const ServiceDef& svc, const AstFile& /*ast
         std::string topic_type = pkg_ + "_" + topic;
         std::string fn_name = prefix + "_proxy_subscribe_" + cToSnakeCase(topic);
         os << "int  " << fn_name << "(" << prefix << "_proxy* p,\n";
+        os << "    omni_topic_callback_mode_t mode,\n";
         os << "    void (*callback)(const " << topic_type << "* msg, void* user_data), void* user_data);\n";
     }
 

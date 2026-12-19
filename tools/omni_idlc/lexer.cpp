@@ -58,6 +58,7 @@ Token Lexer::readIdentifierOrKeyword() {
     if (val == "service")   return Token(TOK_SERVICE, val, l, c);
     if (val == "topic")     return Token(TOK_TOPIC, val, l, c);
     if (val == "publishes") return Token(TOK_PUBLISHES, val, l, c);
+    if (val == "period")    return Token(TOK_PERIOD, val, l, c);
     if (val == "array")     return Token(TOK_ARRAY, val, l, c);
     if (val == "bool")      return Token(TOK_BOOL, val, l, c);
     if (val == "int8")      return Token(TOK_INT8, val, l, c);
@@ -145,7 +146,8 @@ const char* tokenTypeToString(TokenType type) {
     case TOK_PACKAGE: return "package"; case TOK_IMPORT: return "import";
     case TOK_STRUCT: return "struct";
     case TOK_SERVICE: return "service"; case TOK_TOPIC: return "topic";
-    case TOK_PUBLISHES: return "publishes"; case TOK_ARRAY: return "array";
+    case TOK_PUBLISHES: return "publishes"; case TOK_PERIOD: return "period";
+    case TOK_ARRAY: return "array";
     case TOK_BOOL: return "bool"; case TOK_INT8: return "int8";
     case TOK_UINT8: return "uint8"; case TOK_INT16: return "int16";
     case TOK_UINT16: return "uint16"; case TOK_INT32: return "int32";

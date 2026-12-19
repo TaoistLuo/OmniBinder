@@ -132,7 +132,7 @@ static bool recvFullMessage(IMessageConnection& transport, Message& msg, int tim
                 if (!Message::parseHeader(input.data(), input.size(), hdr)) {
                     return false;
                 }
-                size_t total = MESSAGE_HEADER_SIZE + hdr.length;
+                size_t total = MESSAGE_HEADER_SIZE + hdr.length + MESSAGE_CRC_SIZE;
                 if (input.size() >= total) {
                     msg.header = hdr;
                     if (hdr.length > 0) {
@@ -1699,7 +1699,7 @@ TEST(ControlPlaneCompatibilityTest, PublishAdvertisesConfiguredRegisterHost) {
     test::RuntimeThread owner(rt);
     ASSERT_TRUE(waitReady(rt));
     // start() 激活服务后才可发布 topic
-    ASSERT_EQ(rt.publishTopic("host/adv/topic"), 0);
+    ASSERT_EQ(rt.publishTopic("host/adv/topic", 0, 0), 0);
 
     for (int i = 0; i < 200 && !captured; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));

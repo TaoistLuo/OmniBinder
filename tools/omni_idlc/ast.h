@@ -142,7 +142,8 @@ struct MethodDef {
 struct ServiceDef {
     std::string name;
     std::vector<MethodDef> methods;
-    std::vector<std::string> publishes;  // 发布的话题名
+    std::vector<std::string> publishes;       // 发布的话题名
+    std::vector<uint32_t>    publish_periods;  // 与 publishes 对齐的周期（ms，0=只发一次）
 };
 
 /**

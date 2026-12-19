@@ -74,12 +74,14 @@ public:
     struct TopicDeclaration {
         std::string name;
         uint32_t idl_hash;
+        uint32_t period_ms;
     };
 
-    void addTopic(const char* topic_name, uint32_t idl_hash) {
+    void addTopic(const char* topic_name, uint32_t idl_hash, uint32_t period_ms) {
         TopicDeclaration declaration;
         declaration.name = topic_name ? topic_name : "";
         declaration.idl_hash = idl_hash;
+        declaration.period_ms = period_ms;
         topics_.push_back(declaration);
     }
 
@@ -102,7 +104,8 @@ public:
 protected:
     void onStart() override {
         for (size_t i = 0; i < topics_.size(); ++i) {
-            declarePublishedTopic(topics_[i].name, topics_[i].idl_hash);
+            declarePublishedTopic(topics_[i].name, topics_[i].idl_hash,
+                                  topics_[i].period_ms);
         }
     }
 
@@ -701,9 +704,10 @@ void omni_service_add_method_ex(omni_service_t* svc, uint32_t method_id, const c
     }
 }
 
-void omni_service_add_topic(omni_service_t* svc, const char* topic_name, uint32_t idl_hash) {
+void omni_service_add_topic(omni_service_t* svc, const char* topic_name,
+                            uint32_t idl_hash, uint32_t period_ms) {
     if (svc && svc->bridge) {
-        svc->bridge->addTopic(topic_name, idl_hash);
+        svc->bridge->addTopic(topic_name, idl_hash, period_ms);
     }
 }
 
@@ -971,10 +975,10 @@ void omni_runtime_stop_heartbeat(omni_runtime_t* runtime, const char* service_na
 }
 
 int omni_runtime_publish_topic(omni_runtime_t* runtime, const char* topic_name,
-    uint32_t idl_hash)
+    uint32_t idl_hash, uint32_t period_ms)
 {
     if (!runtime || !topic_name) return OMNI_ERR_INVALID_PARAM;
-    return runtime->runtime.publishTopic(topic_name, idl_hash);
+    return runtime->runtime.publishTopic(topic_name, idl_hash, period_ms);
 }
 
 int omni_runtime_broadcast(omni_runtime_t* runtime, uint32_t topic_id,
@@ -985,10 +989,17 @@ int omni_runtime_broadcast(omni_runtime_t* runtime, uint32_t topic_id,
 }
 
 int omni_runtime_subscribe_topic(omni_runtime_t* runtime, const char* topic_name,
-    uint32_t expected_idl_hash, omni_topic_callback_t callback, void* user_data)
+    uint32_t expected_idl_hash, omni_topic_callback_mode_t mode,
+    omni_topic_callback_t callback, void* user_data)
 {
     if (!runtime || !topic_name || !callback) return OMNI_ERR_INVALID_PARAM;
-    return runtime->runtime.subscribeTopic(topic_name, expected_idl_hash,
+    if (mode != OMNI_TOPIC_CALLBACK_EVERY_FRAME && mode != OMNI_TOPIC_CALLBACK_ON_CHANGE) {
+        return OMNI_ERR_INVALID_PARAM;
+    }
+    const omnibinder::TopicCallbackMode cpp_mode =
+        mode == OMNI_TOPIC_CALLBACK_ON_CHANGE ? omnibinder::TopicCallbackMode::OnChange
+                                              : omnibinder::TopicCallbackMode::EveryFrame;
+    return runtime->runtime.subscribeTopic(topic_name, expected_idl_hash, cpp_mode,
         [callback, user_data](uint32_t topic_id, const omnibinder::Buffer& data) {
             omni_buffer_t wrap;
             wrap.buf = omnibinder::Buffer(data.data(), data.size());

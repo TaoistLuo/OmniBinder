@@ -60,7 +60,8 @@ int main(int argc, char* argv[]) {
                     result.value().code, result.value().message.c_str());
     }
 
-    proxy.SubscribeUpdate([](const demo::Update& update) {
+    proxy.SubscribeUpdate(omnibinder::TopicCallbackMode::OnChange,
+        [](const demo::Update& update) {
         std::printf("Update => value=%d text=%s\n", update.value, update.text.c_str());
     });
 

@@ -21,6 +21,14 @@ TopicRuntime::SubscriptionSelector toRuntimeSelector(
     return runtime_selector;
 }
 
+bool copyBufferPayload(const Buffer& src, Buffer& dst) {
+    dst.clear();
+    if (src.size() == 0) {
+        return true;
+    }
+    return dst.writeRaw(src.data(), src.size());
+}
+
 uint8_t selectorWireMode(const TopicSubscriptionSelector& selector) {
     return selector.instance_level ? TOPIC_SUB_MODE_INSTANCE : TOPIC_SUB_MODE_SERVICE;
 }
@@ -217,9 +225,144 @@ int OmniRuntime::Impl::restoreServiceWatch(uint64_t watch_id) {
 // 话题
 // ============================================================
 
-int OmniRuntime::Impl::publishTopic(const std::string& topic_name, uint32_t idl_hash) {
-    return callSerialized([this, &topic_name, idl_hash]() -> int {
-        return publishTopicInternal(topic_name, idl_hash);
+TopicPublishState* OmniRuntime::Impl::findTopicPublish(const std::string& topic_name) {
+    std::map<std::string, TopicPublishState>::iterator it = topic_publishes_.find(topic_name);
+    return it == topic_publishes_.end() ? NULL : &it->second;
+}
+
+TopicPublishState* OmniRuntime::Impl::findTopicPublishById(uint32_t topic_id) {
+    for (std::map<std::string, TopicPublishState>::iterator it = topic_publishes_.begin();
+         it != topic_publishes_.end(); ++it) {
+        if (it->second.topic_id == topic_id) {
+            return &it->second;
+        }
+    }
+    return NULL;
+}
+
+uint64_t OmniRuntime::Impl::newPublishEpoch() {
+    ++publish_epoch_counter_;
+    uint64_t epoch = (static_cast<uint64_t>(platform::currentTimeMs()) << 16)
+                   ^ (publish_epoch_counter_ * 0x9E3779B97F4A7C15ULL);
+    if (epoch == 0) {
+        epoch = 1;
+    }
+    return epoch;
+}
+
+void OmniRuntime::Impl::cancelTopicPublishTimer(TopicPublishState& state) {
+    if (state.timer_id > 0) {
+        if (loop_) {
+            loop_->cancelTimer(state.timer_id);
+        }
+        state.timer_id = 0;
+    }
+}
+
+TopicPublishState& OmniRuntime::Impl::ensureTopicPublish(
+    const std::string& topic_name, uint32_t topic_id, const std::string& owner_service,
+    uint32_t idl_hash, uint32_t period_ms) {
+    TopicPublishState& state = topic_publishes_[topic_name];
+    if (state.epoch == 0) {
+        state.epoch = newPublishEpoch();
+        state.seq = 0;
+        state.has_payload = false;
+        state.timer_id = 0;
+    }
+    state.topic_name = topic_name;
+    state.topic_id = topic_id;
+    if (!owner_service.empty() || state.owner_service.empty()) {
+        state.owner_service = owner_service;
+    }
+    state.idl_hash = idl_hash;
+    state.period_ms = period_ms;
+    if (state.period_ms == 0) {
+        cancelTopicPublishTimer(state);
+    }
+    return state;
+}
+
+void OmniRuntime::Impl::scheduleTopicPublishTimer(const std::string& topic_name,
+                                                  uint32_t delay_ms) {
+    if (!loop_ || delay_ms == 0) {
+        return;
+    }
+    TopicPublishState* state = findTopicPublish(topic_name);
+    if (!state) {
+        return;
+    }
+    if (state->timer_id > 0) {
+        loop_->cancelTimer(state->timer_id);
+        state->timer_id = 0;
+    }
+    const uint32_t timer_id = loop_->addTimer(delay_ms, [this, topic_name]() {
+        this->onTopicPublishTimer(topic_name);
+    }, false);
+    state = findTopicPublish(topic_name);
+    if (state) {
+        state->timer_id = timer_id;
+    } else if (loop_) {
+        loop_->cancelTimer(timer_id);
+    }
+}
+
+void OmniRuntime::Impl::onTopicPublishTimer(const std::string& topic_name) {
+    std::map<std::string, TopicPublishState>::iterator it = topic_publishes_.find(topic_name);
+    if (it == topic_publishes_.end()) {
+        return;
+    }
+    it->second.timer_id = 0;
+    const uint32_t period_ms = it->second.period_ms;
+    if (period_ms == 0) {
+        return;
+    }
+    if (!it->second.has_payload) {
+        scheduleTopicPublishTimer(topic_name, period_ms);
+        return;
+    }
+
+    // 发送期间可能触发用户回调（断连/注销/重入 Broadcast），因此先拷贝快照
+    const uint32_t topic_id = it->second.topic_id;
+    const uint64_t epoch = it->second.epoch;
+    const uint64_t seq = it->second.seq;
+    Buffer snapshot;
+    if (!copyBufferPayload(it->second.latest_payload, snapshot)) {
+        OMNI_LOG_ERROR(LOG_TAG, "topic_periodic_snapshot_copy_failed topic=%s",
+                       topic_name.c_str());
+        scheduleTopicPublishTimer(topic_name, period_ms);
+        return;
+    }
+    sendBroadcastFrame(topic_id, epoch, seq, snapshot);
+
+    // 重入可能已注销发布状态或重新调度定时器，按名重查后再决定续期
+    it = topic_publishes_.find(topic_name);
+    if (it != topic_publishes_.end() && it->second.period_ms > 0
+        && it->second.timer_id == 0 && it->second.has_payload) {
+        scheduleTopicPublishTimer(topic_name, it->second.period_ms);
+    }
+}
+
+void OmniRuntime::Impl::removeTopicPublishersByOwner(const std::string& owner_service) {
+    std::vector<std::string> names;
+    for (std::map<std::string, TopicPublishState>::iterator it = topic_publishes_.begin();
+         it != topic_publishes_.end(); ++it) {
+        if (it->second.owner_service == owner_service) {
+            names.push_back(it->first);
+        }
+    }
+    for (size_t i = 0; i < names.size(); ++i) {
+        std::map<std::string, TopicPublishState>::iterator it =
+            topic_publishes_.find(names[i]);
+        if (it == topic_publishes_.end()) continue;
+        cancelTopicPublishTimer(it->second);
+        topic_publishes_.erase(it);
+    }
+}
+
+int OmniRuntime::Impl::publishTopic(const std::string& topic_name, uint32_t idl_hash,
+                                    uint32_t period_ms) {
+    return callSerialized([this, &topic_name, idl_hash, period_ms]() -> int {
+        return publishTopicInternal(topic_name, idl_hash, period_ms);
     });
 }
 
@@ -227,6 +370,7 @@ int OmniRuntime::Impl::publishTopicForService(LocalServiceEntry* entry,
                                                const std::string& service_name,
                                                const std::string& topic_name,
                                                uint32_t idl_hash,
+                                               uint32_t period_ms,
                                                bool allow_pending) {
     if (!entry || !entry->service) {
         return static_cast<int>(ErrorCode::ERR_SERVICE_NOT_FOUND);
@@ -238,6 +382,7 @@ int OmniRuntime::Impl::publishTopicForService(LocalServiceEntry* entry,
             return static_cast<int>(ErrorCode::ERR_SM_UNREACHABLE);
         }
         topic_runtime_.rememberPublishedTopic(topic_name, topic_id, service_name, idl_hash);
+        ensureTopicPublish(topic_name, topic_id, service_name, idl_hash, period_ms);
         return 0;
     }
 
@@ -263,6 +408,7 @@ int OmniRuntime::Impl::publishTopicForService(LocalServiceEntry* entry,
     if (ret != 0) {
         if (allow_pending && isTransientSmError(ret)) {
             topic_runtime_.rememberPublishedTopic(topic_name, topic_id, service_name, idl_hash);
+            ensureTopicPublish(topic_name, topic_id, service_name, idl_hash, period_ms);
             return 0;
         }
         return ret;
@@ -277,6 +423,7 @@ int OmniRuntime::Impl::publishTopicForService(LocalServiceEntry* entry,
     }
 
     topic_runtime_.rememberPublishedTopic(topic_name, topic_id, service_name, idl_hash);
+    ensureTopicPublish(topic_name, topic_id, service_name, idl_hash, period_ms);
     return 0;
 }
 
@@ -290,7 +437,8 @@ int OmniRuntime::Impl::publishDeclaredTopicsForService(const std::string& servic
     const std::vector<PublishedTopicInfo>& topics = service->publishedTopics();
     for (size_t i = 0; i < topics.size(); ++i) {
         int ret = publishTopicForService(entry, service_name, topics[i].name,
-                                        topics[i].idl_hash, allow_pending);
+                                        topics[i].idl_hash, topics[i].period_ms,
+                                        allow_pending);
         if (ret != 0) {
             OMNI_LOG_WARN(LOG_TAG, "publish topic %s for service %s failed err=%d",
                           topics[i].name.c_str(), service_name.c_str(), ret);
@@ -299,20 +447,21 @@ int OmniRuntime::Impl::publishDeclaredTopicsForService(const std::string& servic
     return 0;
 }
 
-int OmniRuntime::Impl::publishTopicInternal(const std::string& topic_name, uint32_t idl_hash) {
+int OmniRuntime::Impl::publishTopicInternal(const std::string& topic_name, uint32_t idl_hash,
+                                            uint32_t period_ms) {
     if (!initialized_) {
         return static_cast<int>(ErrorCode::ERR_NOT_INITIALIZED);
     }
 
     Message msg(MessageType::MSG_PUBLISH_TOPIC, allocSequence());
     msg.payload.writeString(topic_name);
-    
+
     // 构建 publisher ServiceInfo 供 SM 告知订阅者连接地址。
     // 使用第一个已注册本地服务的监听端口；若没有本地服务则返回 ERR_SERVICE_NOT_FOUND
     // （与 initDiagDataService 的差异路径不同：它会在 publish 前先注册一个专用诊断服务，保证存在本地服务）。
     ServiceInfo pub_info;
     pub_info.host_id = host_id_;
-    
+
     if (!local_services_.empty()) {
         LocalServiceEntry* entry = local_services_.begin()->second;
         pub_info.name = local_services_.begin()->first;
@@ -337,7 +486,7 @@ int OmniRuntime::Impl::publishTopicInternal(const std::string& topic_name, uint3
     if (!msg.payload.writeUint32(idl_hash)) {
         return static_cast<int>(ErrorCode::ERR_SERIALIZE);
     }
-    
+
     Message reply;
     int ret = sendSMRequestAndWaitReply(msg, reply);
     if (ret != 0) return ret;
@@ -352,6 +501,7 @@ int OmniRuntime::Impl::publishTopicInternal(const std::string& topic_name, uint3
 
     uint32_t topic_id = fnv1a_32(topic_name);
     topic_runtime_.rememberPublishedTopic(topic_name, topic_id, pub_info.name, idl_hash);
+    ensureTopicPublish(topic_name, topic_id, pub_info.name, idl_hash, period_ms);
     return 0;
 }
 
@@ -362,11 +512,63 @@ int OmniRuntime::Impl::broadcast(uint32_t topic_id, const Buffer& data) {
 }
 
 int OmniRuntime::Impl::broadcastInternal(uint32_t topic_id, const Buffer& data) {
+    if (!initialized_) {
+        return static_cast<int>(ErrorCode::ERR_NOT_INITIALIZED);
+    }
+    TopicPublishState* state = findTopicPublishById(topic_id);
+    if (!state) {
+        // 正常路径先 publishTopic 再 broadcast；防御路径按 topic_runtime 已登记信息补状态
+        std::string topic_name;
+        std::string owner_service;
+        uint32_t idl_hash = 0;
+        if (!topic_runtime_.findPublishedTopic(topic_id, topic_name, owner_service, idl_hash)) {
+            topic_name = std::string("#topic-") + std::to_string(static_cast<unsigned long>(topic_id));
+            owner_service.clear();
+        }
+        ensureTopicPublish(topic_name, topic_id, owner_service, idl_hash, 0);
+        state = findTopicPublish(topic_name);
+        if (!state) {
+            return static_cast<int>(ErrorCode::ERR_INTERNAL);
+        }
+    }
+
+    // 1. 覆盖最新快照缓存；2. 样本版本号递增（从 1 开始）；3. 立即发送；
+    // 4. period > 0 时把周期刷新定时器重置为从本次调用起算 period_ms。
+    if (!copyBufferPayload(data, state->latest_payload)) {
+        return static_cast<int>(ErrorCode::ERR_OUT_OF_MEMORY);
+    }
+    state->has_payload = true;
+    ++state->seq;
+    if (state->seq == 0) {
+        state->seq = 1;
+    }
+    const uint64_t epoch = state->epoch;
+    const uint64_t seq = state->seq;
+    const uint32_t period_ms = state->period_ms;
+    const std::string topic_name = state->topic_name;
+    if (period_ms > 0) {
+        scheduleTopicPublishTimer(topic_name, period_ms);
+    }
+
+    Buffer snapshot;
+    if (!copyBufferPayload(data, snapshot)) {
+        return static_cast<int>(ErrorCode::ERR_OUT_OF_MEMORY);
+    }
+    return sendBroadcastFrame(topic_id, epoch, seq, snapshot);
+}
+
+int OmniRuntime::Impl::sendBroadcastFrame(uint32_t topic_id, uint64_t epoch,
+                                          uint64_t seq, const Buffer& data) {
+    if (data.size() > 0xFFFFFFFFu) {
+        return static_cast<int>(ErrorCode::ERR_SERIALIZE);
+    }
     Message msg(MessageType::MSG_BROADCAST, 0);
-    msg.payload.writeUint32(topic_id);
-    msg.payload.writeUint32(static_cast<uint32_t>(data.size()));
-    if (data.size() > 0) {
-        msg.payload.writeRaw(data.data(), data.size());
+    if (!msg.payload.writeUint32(topic_id)
+        || !msg.payload.writeUint64(epoch)
+        || !msg.payload.writeUint64(seq)
+        || !msg.payload.writeUint32(static_cast<uint32_t>(data.size()))
+        || (data.size() > 0 && !msg.payload.writeRaw(data.data(), data.size()))) {
+        return static_cast<int>(ErrorCode::ERR_SERIALIZE);
     }
 
     // 诊断 BROADCAST 钩子（diag topic 跳过，防止递归）
@@ -473,9 +675,10 @@ int OmniRuntime::Impl::broadcastInternal(uint32_t topic_id, const Buffer& data) 
 }
 
 int OmniRuntime::Impl::subscribeTopic(const std::string& topic_name, uint32_t expected_idl_hash,
+                                       TopicCallbackMode mode,
                                        const TopicCallback& on_message,
                                        const TopicErrorCallback& on_error) {
-    return callSerialized([this, &topic_name, expected_idl_hash, &on_message, &on_error]() -> int {
+    return callSerialized([this, &topic_name, expected_idl_hash, mode, &on_message, &on_error]() -> int {
         // 普通订阅 = 默认空选择器（匹配任意发布者）；回调适配为携带来源身份的签名
         const TopicSubscriptionSelector selector;
         // 按值捕获 on_message：该回调会被长期存入 topic_runtime_，
@@ -487,8 +690,8 @@ int OmniRuntime::Impl::subscribeTopic(const std::string& topic_name, uint32_t ex
                     on_message(topic_id, data);
                 }
             };
-        return subscribeTopicInternal(selector, topic_name, expected_idl_hash, source_cb,
-                                      on_error);
+        return subscribeTopicInternal(selector, topic_name, expected_idl_hash, mode,
+                                      source_cb, on_error);
     });
 }
 
@@ -505,20 +708,22 @@ int OmniRuntime::Impl::unsubscribeTopic(const std::string& topic_name) {
 int OmniRuntime::Impl::subscribeTopic(const TopicSubscriptionSelector& selector,
                                       const std::string& topic_name,
                                       uint32_t expected_idl_hash,
+                                      TopicCallbackMode mode,
                                       const TopicSourceCallback& on_message,
                                       const TopicErrorCallback& on_error) {
     return callSerialized(
-        [this, &selector, &topic_name, expected_idl_hash, &on_message, &on_error]() -> int {
-            return subscribeTopicInternal(selector, topic_name, expected_idl_hash,
+        [this, &selector, &topic_name, expected_idl_hash, mode, &on_message, &on_error]() -> int {
+            return subscribeTopicInternal(selector, topic_name, expected_idl_hash, mode,
                                           on_message, on_error);
         });
 }
 
 int OmniRuntime::Impl::subscribeTopicInternal(
     const TopicSubscriptionSelector& selector, const std::string& topic_name,
-    uint32_t expected_idl_hash, const TopicSourceCallback& callback,
-    const TopicErrorCallback& on_error) {
-    if (selector.publisher_service.empty() && selector.instance_level) {
+    uint32_t expected_idl_hash, TopicCallbackMode mode,
+    const TopicSourceCallback& callback, const TopicErrorCallback& on_error) {
+    if ((selector.publisher_service.empty() && selector.instance_level)
+        || (mode != TopicCallbackMode::EveryFrame && mode != TopicCallbackMode::OnChange)) {
         return static_cast<int>(ErrorCode::ERR_INVALID_PARAM);
     }
     const TopicRuntime::SubscriptionSelector runtime_selector =
@@ -577,7 +782,7 @@ int OmniRuntime::Impl::subscribeTopicInternal(
     }
 
     topic_runtime_.rememberSubscription(topic_name, runtime_selector, callback,
-                                        expected_idl_hash);
+                                        expected_idl_hash, mode);
     topic_runtime_.setErrorCallback(topic_name, runtime_selector, on_error);
     return 0;
 }

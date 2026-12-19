@@ -59,14 +59,16 @@ OmniRuntime* Service::runtime() const {
     return runtime_;
 }
 
-void Service::declarePublishedTopic(const std::string& topic_name, uint32_t idl_hash) {
+void Service::declarePublishedTopic(const std::string& topic_name, uint32_t idl_hash,
+                                    uint32_t period_ms) {
     for (size_t i = 0; i < published_topics_.size(); ++i) {
         if (published_topics_[i].name == topic_name) {
             published_topics_[i].idl_hash = idl_hash;
+            published_topics_[i].period_ms = period_ms;
             return;
         }
     }
-    published_topics_.push_back(PublishedTopicInfo(topic_name, idl_hash));
+    published_topics_.push_back(PublishedTopicInfo(topic_name, idl_hash, period_ms));
 }
 
 void Service::onStart() {}

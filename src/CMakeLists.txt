@@ -4,6 +4,7 @@ set(OMNIBINDER_SOURCES
     # core
     core/log.cpp
     core/buffer.cpp
+    core/crc32c.cpp
     core/buffer_view.cpp
     core/message.cpp
     core/message_reader.cpp
