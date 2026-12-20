@@ -2,8 +2,8 @@
 
 [中文](omni-tool-usage.md) | English
 
-> **Version**: 1.2.0
-> **Updated**: 2026-10-31
+> **Version**: 2.0.0
+> **Updated**: 2026-12-20
 
 ## Overview
 
@@ -661,5 +661,5 @@ When `omni-cli` and the target service run on the same machine, OmniBinder autom
 
 ---
 
-**Document version**: 1.2.0
-**Last updated**: 2026-09-21
+**Document version**: 2.0.0
+**Last updated**: 2026-12-20

@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 #include <omnibinder/error.h>
+#include <omnibinder/omnibinder.h>
+#include <omnibinder/message.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -72,6 +74,19 @@ TEST(ErrorCodeCompatibilityTest, PublicValuesAndStringsRemainStable) {
 TEST(ErrorCodeCompatibilityTest, UnknownValueUsesStableFallbackText) {
     EXPECT_STREQ(errorCodeToString(static_cast<ErrorCode>(1234567)),
                  "Unknown error code");
+}
+
+TEST(VersionCompatibilityTest, ReportsMajorTwoForProtocolV2) {
+    EXPECT_STREQ(omnibinder::version(), "2.0.0");
+    int major = -1;
+    int minor = -1;
+    int patch = -1;
+    omnibinder::versionNumbers(major, minor, patch);
+    EXPECT_EQ(major, 2);
+    EXPECT_EQ(minor, 0);
+    EXPECT_EQ(patch, 0);
+    // Wire protocol version is independent from the library release version.
+    EXPECT_EQ(omnibinder::OMNI_VERSION, 0x0002);
 }
 
 } // namespace
