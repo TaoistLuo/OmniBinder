@@ -735,7 +735,7 @@ Instance: instance_id="" (default) host_id="<host_id>" endpoint=127.0.0.1:<dynam
 # 调用接口（JSON 模式）
 $ ./target/bin/omni-cli --idl examples/all_type_example/sensor_service.bidl call SensorService GetLatestData
 No instance selector given; using deterministic first instance: instance_id="" (default) host_id="<host_id>" endpoint=127.0.0.1:<dynamic>
-  Hint: use --instance-id <id> [--host-id <id>] to target another instance.
+  Hint: use --id <id> to target another instance.
 Calling SensorService.GetLatestData() ...
   interface_id = 0xa112646d
   method_id    = 0x61564c6c

@@ -435,7 +435,7 @@ This C client now demonstrates the same feature matrix as the C++ client:
 **Select a specific instance:**
 
 ```bash
-./build/target/bin/omni-cli info SensorService --instance-id ttyUSB1
+./build/target/bin/omni-cli info SensorService --id ttyUSB1
 ```
 
 **IDL-aware mode:**
@@ -450,7 +450,7 @@ Current `omni-cli` rules:
 
 - with `--idl`, `call` uses **JSON input**
 - without `--idl`, parameters must be passed as raw hex payload
-- the target instance is selected with `--instance-id` / `--host-id`; without a selector `call` uses the deterministic first instance and reports it
+- the target instance is selected with `--id`; without a selector `call` uses the deterministic first instance and reports it
 - JSON I/O supports:
   - primitive types
   - string

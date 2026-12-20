@@ -17,7 +17,7 @@
 - 列出所有在线服务实例（服务名 / `instance_id` / `host_id` / `host:port`）
 - 列出所有在线 runtime / PID
 - 枚举某个服务名下的全部实例，并查看接口和方法签名
-- 按 `instance_id` 调用指定逻辑实例的方法（`--host-id` 兼容保留，不再参与逻辑选择）
+- 按 `instance_id` 调用指定逻辑实例的方法
 - 显示调用耗时统计
 - 按 PID 设置运行时日志级别
 - 订阅 IDL 主题并将收到的消息打印为 JSON
@@ -37,17 +37,19 @@ omni-cli [options] <command> [args]
 
 | 选项 | 说明 | 默认值 |
 |------|------|--------|
-| `-h, --host <addr>` | ServiceManager 地址 | 127.0.0.1 |
-| `-p, --port <port>` | ServiceManager 端口 | 9900 |
+| `-h, --help` | 显示帮助信息 | - |
+| `--ip <addr>` | ServiceManager 地址（IP 或主机名） | 127.0.0.1 |
+| `--port <port>` | ServiceManager 端口 | 9900 |
 | `--idl <file.bidl>` | IDL 文件路径（启用 JSON 支持） | 无 |
-| `--instance-id <id>` | 目标实例标识（`info` / `call`）；`--instance-id ''` 选择默认实例 | 无（见各命令） |
-| `--host-id <id>` | 兼容/诊断用 host 过滤；不参与逻辑身份 | 无（见各命令） |
-| `--help` | 显示帮助信息 | - |
+| `--id <id>` | 目标逻辑实例 `instance_id`（`info` / `call` / `pre-code`）；`--id ''` 选择默认实例 | 无（见各命令） |
+| `--pid <pid>` | 运行时 PID（`log` / `watch`） | 无 |
+| `--level <F\|E\|W\|I\|D\|V\|O>` | 日志级别（`log-set`） | 无 |
+| `--filter <name>` | watch 过滤条件（`watch`） | 无 |
 
-> `--instance-id` / `--host-id` 是**实例选择器**，语义统一：
-> - 推荐只给 `--instance-id`：在该服务名下匹配唯一逻辑实例。
-> - `--host-id` 仅作为兼容/诊断筛选；逻辑身份不依赖 host。
-> - 都不给：`call` 使用**确定性第一实例**并在输出中显式说明；`info` 在多实例时只枚举、不擅自选一个。
+> `--id` 是唯一的**实例选择器**：在该服务名下匹配唯一逻辑实例。
+> - 给 `--id ''` 可精确选中默认实例；
+> - 不给 `--id`：`call` / `pre-code` 使用**确定性第一实例**并在输出中显式说明；`info` 在多实例时只枚举、不擅自选一个。
+> - `host_id` 仅在 `list` / `info` 输出中展示，是部署元数据，不参与实例选择；`--ip` / `--port` 用于连接 ServiceManager。
 
 ### 可用命令
 
@@ -55,10 +57,11 @@ omni-cli [options] <command> [args]
 |------|------|
 | `list` | 列出所有在线服务实例 |
 | `ps` | 列出在线 runtime PID、角色、日志级别和服务 |
-| `info <service> [--instance-id <id>] [--host-id <id>]` | 枚举服务名下的实例并查看指定实例的接口 |
-| `call <service> <method> [params] [--instance-id <id>] [--host-id <id>]` | 调用指定实例的方法 |
-| `log set --pid <pid> --level <F\|E\|W\|I\|D\|V\|O>` | 设置指定 runtime 日志级别 |
-| `subscribe <topic>` | 订阅主题，输出格式化 JSON 消息（需 `--idl`） |
+| `info <service> [--id <id>]` | 枚举服务名下的实例并查看指定实例的接口 |
+| `call <service> <method> [params] [--id <id>]` | 调用指定实例的方法 |
+| `pre-code <service> <method>` | 生成可直接复制修改的完整 `call` 调用命令（需 `--idl`） |
+| `log-set --pid <pid> --level <F\|E\|W\|I\|D\|V\|O>` | 设置指定 runtime 日志级别（兼容别名 `log set`） |
+| `sub <topic>` | 订阅主题，输出格式化 JSON 消息（需 `--idl`；兼容别名 `subscribe`） |
 | `watch --pid <pid> --idl <file.bidl> [--filter <name>]` | 观察指定 PID 的业务接口 I/O |
 
 ---
@@ -99,7 +102,7 @@ Total: 3 service instances online
 ```
 
 > 同名不同 `instance_id` 的实例会并列出现；某实例的 `instance_id` 为空时显示
-> `(default)`，可用 `--instance-id ''` 精确选中它。
+> `(default)`，可用 `--id ''` 精确选中它。
 
 ---
 
@@ -131,15 +134,15 @@ PID      ROLE     LOG   PROCESS              SERVICES
 
 **语法**：
 ```bash
-omni-cli info <service_name> [--instance-id <id>] [--host-id <id>]
+omni-cli info <service_name> [--id <id>]
 ```
 
 **行为**：
 1. 先枚举该服务名下的所有实例（表格与 `list` 相同的列）。
-2. 若给出 `--instance-id` / `--host-id`，解析出唯一目标实例并显示其接口。
+2. 若给出 `--id`，解析出唯一目标实例并显示其接口。
 3. 若未给出选择器：
    - 只有一个实例：直接显示该实例的接口，并在 `Instance:` 行标明是哪一个。
-   - 有多个实例：**只枚举不擅自选择**，提示用 `--instance-id`/`--host-id` 指定要查看的实例。
+   - 有多个实例：**只枚举不擅自选择**，提示用 `--id` 指定要查看的实例。
 
 **示例 1：单一实例（未指定选择器）**
 ```bash
@@ -171,12 +174,12 @@ NAME                     INSTANCE_ID          HOST_ID                          E
 SensorService            ttyUSB0              0cee7b0ae232461ba25df5376b29b46b 127.0.0.1:35451       ONLINE
 SensorService            ttyUSB1              0cee7b0ae232461ba25df5376b29b46b 127.0.0.1:35452       ONLINE
 
-Multiple instances found; not selecting one automatically. Use --instance-id <id> [--host-id <id>] to inspect a specific instance.
+Multiple instances found; not selecting one automatically. Use --id <id> to inspect a specific instance.
 ```
 
 **示例 3：选中指定实例（可加 `--idl` 展开字段）**
 ```bash
-$ omni-cli --idl examples/all_type_example/sensor_service.bidl info SensorService --instance-id ttyUSB1
+$ omni-cli --idl examples/all_type_example/sensor_service.bidl info SensorService --id ttyUSB1
 Service: SensorService
 NAME                     INSTANCE_ID          HOST_ID                          ENDPOINT              STATUS
 ------------------------ -------------------- -------------------------------- --------------------- ------
@@ -225,11 +228,11 @@ Instance: instance_id="ttyUSB1" host_id="0cee7b0ae232461ba25df5376b29b46b" endpo
 
 **语法**：
 ```bash
-omni-cli call <service> <method> [params] [--instance-id <id>] [--host-id <id>]
+omni-cli call <service> <method> [params] [--id <id>]
 ```
 
 **实例选择语义**：
-- 给出 `--instance-id`（可选 `--host-id`）：调用精确匹配的实例；无匹配或歧义（跨主机同名实例）时明确报错。
+- 给出 `--id`：调用精确匹配的实例；无匹配或出现重复逻辑身份（异常配置）时明确报错。
 - 不给任何选择器：调用**确定性第一实例**（与 `list` 首行一致），并在输出首行显式说明实际命中的是哪个实例。
 
 #### 4.1 Hex 模式（不指定 IDL）
@@ -238,7 +241,7 @@ omni-cli call <service> <method> [params] [--instance-id <id>] [--host-id <id>]
 
 ```bash
 # 显式指定实例（无参数方法）
-$ omni-cli call SensorService GetLatestData --instance-id ttyUSB1
+$ omni-cli call SensorService GetLatestData --id ttyUSB1
 Target instance: instance_id="ttyUSB1" host_id="0cee7b0ae232461ba25df5376b29b46b" endpoint=127.0.0.1:35452
 Calling SensorService.GetLatestData() ...
   interface_id = 0xa112646d
@@ -249,7 +252,7 @@ Response (status=OK, 38 bytes, 0.75 ms):
 # 未指定实例：使用确定性第一实例并明确提示
 $ omni-cli call SensorService ResetSensor 01000000
 No instance selector given; using deterministic first instance: instance_id="ttyUSB0" host_id="0cee7b0ae232461ba25df5376b29b46b" endpoint=127.0.0.1:35451
-  Hint: use --instance-id <id> [--host-id <id>] to target another instance.
+  Hint: use --id <id> to target another instance.
 Calling SensorService.ResetSensor() ...
   interface_id = 0xa112646d
   method_id    = 0x7f2b95ee
@@ -262,12 +265,12 @@ Response (status=OK, 0 bytes, 0.61 ms):
 使用 IDL 类型信息编码参数；可解码的非 `void` 响应显示为格式化 JSON，否则回退为 hex（解码失败时同时显示警告）。
 
 ```bash
-omni-cli --idl <file.bidl> call <service> <method> [json_params] [--instance-id <id>] [--host-id <id>]
+omni-cli --idl <file.bidl> call <service> <method> [json_params] [--id <id>]
 ```
 
 **示例 1：无参数方法**
 ```bash
-$ omni-cli --idl examples/all_type_example/sensor_service.bidl call SensorService GetLatestData --instance-id ttyUSB1
+$ omni-cli --idl examples/all_type_example/sensor_service.bidl call SensorService GetLatestData --id ttyUSB1
 Target instance: instance_id="ttyUSB1" host_id="0cee7b0ae232461ba25df5376b29b46b" endpoint=127.0.0.1:35452
 Calling SensorService.GetLatestData() ...
   interface_id = 0xa112646d
@@ -285,7 +288,7 @@ Response (status=OK, 38 bytes, 0.81 ms):
 **示例 2：结构体参数**
 ```bash
 $ omni-cli --idl examples/all_type_example/sensor_service.bidl call SensorService SetThreshold \
-  '{"command_type":1,"target":"sensor1","value":100}' --instance-id ttyUSB1
+  '{"command_type":1,"target":"sensor1","value":100}' --id ttyUSB1
 Target instance: instance_id="ttyUSB1" host_id="0cee7b0ae232461ba25df5376b29b46b" endpoint=127.0.0.1:35452
 Calling SensorService.SetThreshold() ...
   interface_id = 0xa112646d
@@ -300,7 +303,7 @@ Response (status=OK, 10 bytes, 0.47 ms):
 
 **示例 3：基础类型参数**
 ```bash
-$ omni-cli --idl examples/all_type_example/sensor_service.bidl call SensorService ResetSensor 1 --instance-id ttyUSB0
+$ omni-cli --idl examples/all_type_example/sensor_service.bidl call SensorService ResetSensor 1 --id ttyUSB0
 Target instance: instance_id="ttyUSB0" host_id="0cee7b0ae232461ba25df5376b29b46b" endpoint=127.0.0.1:35451
 Calling SensorService.ResetSensor() ...
   interface_id = 0xa112646d
@@ -320,13 +323,51 @@ Response (status=OK, 0 bytes, 0.58 ms):
 
 ---
 
-### 5. log set - 设置运行时日志级别
+### 5. pre-code - 生成可直接复制执行的调用命令
+
+根据当前 ServiceManager 中的服务实例信息和 `--idl` 类型定义，自动生成一条完整的
+`omni-cli ... call ...` 命令，包含主机、端口、IDL、目标 `instance_id` 和参数模板。
+成功时 **stdout 只输出这一行命令**（错误/诊断写入 stderr），可直接复制到终端，
+修改参数后回车执行。
+
+**语法**：
+```bash
+omni-cli [全局选项] pre-code <service> <method>
+```
+
+- 必须提供 `--idl <file.bidl>`；
+- 支持 `--id <id>` 选择目标实例，未指定时与 `call` 一样使用确定性第一实例，并把解析出的实际 `instance_id` 写入生成命令；
+- 生成的命令显式包含 `--ip`、`--port`、`--idl`、`--id` 和 `call`；默认实例写出为 `--id ''`；
+- 参数模板由 IDL 递归生成：
+  - `bool` → `false`，数值类型 → `0`
+  - 结构体字段 `string` → `""`；顶层标量 `string` → 非空占位符 `text`（避免被当作未提供参数）
+  - `array<T>` → 一个示例元素（如 `[0]`）；无法用 JSON 编码的元素（如 `bytes` 或递归结构）回退为 `[]`
+  - 结构体直接包含 `bytes` 字段时无法用 JSON 模式编码，命令会明确报错并返回非 0
+- 命令行参数按 POSIX shell 规则做单引号安全转义。
+
+**示例**：
+```bash
+$ omni-cli --idl examples/all_type_example/sensor_service.bidl --id ttyUSB1 pre-code SensorService SetThreshold
+omni-cli --ip 127.0.0.1 --port 9900 --idl examples/all_type_example/sensor_service.bidl --id ttyUSB1 call SensorService SetThreshold '{"command_type":0,"target":"","value":0}'
+
+# 复制上一条命令，修改 JSON 后直接执行
+$ omni-cli --ip 127.0.0.1 --port 9900 --idl examples/all_type_example/sensor_service.bidl --id ttyUSB1 call SensorService SetThreshold '{"command_type":1,"target":"sensor1","value":100}'
+```
+
+**说明**：
+- `pre-code` 会连接 ServiceManager 解析当前在线实例和方法元数据，不需要真正发起 RPC；
+- 若方法元数据的 `param_types` 为空而 IDL 声明该方法有参数，会报错而不是生成缺参命令；
+- 生成的命令是单行、不可执行任何注入字符（参数均经过 shell 转义）。
+
+---
+
+### 6. log-set - 设置运行时日志级别（兼容别名 `log set`）
 
 按 PID 调整指定 runtime 的日志级别。PID 可通过 `omni-cli ps` 获取。
 
 **语法**：
 ```bash
-omni-cli log set --pid <pid> --level <F|E|W|I|D|V|O>
+omni-cli log-set --pid <pid> --level <F|E|W|I|D|V|O>
 ```
 
 日志级别含义：
@@ -343,19 +384,19 @@ omni-cli log set --pid <pid> --level <F|E|W|I|D|V|O>
 
 **示例**：
 ```bash
-omni-cli log set --pid 12345 --level D
+omni-cli log-set --pid 12345 --level D
 ```
 
 ---
 
-### 6. subscribe - 订阅主题并输出 JSON
+### 7. sub - 订阅主题并输出 JSON（兼容别名 `subscribe`）
 
 按 IDL 主题定义订阅一个 topic。收到消息后，每条消息在 **stdout** 输出格式化 JSON；
 日志和订阅状态输出到 **stderr**，方便把 stdout 直接交给 `jq` 或程序处理。
 
 **语法**：
 ```bash
-omni-cli --idl <file.bidl> subscribe <topic>
+omni-cli --idl <file.bidl> sub <topic>
 ```
 
 - `--idl` 必填，且 IDL 中必须存在该 topic 定义。
@@ -393,13 +434,13 @@ omni-cli --idl <file.bidl> subscribe <topic>
 
 **示例**：
 ```bash
-omni-cli --idl examples/all_type_example/sensor_service.bidl subscribe SensorUpdate
-omni-cli --idl examples/all_type_example/sensor_service.bidl subscribe SensorUpdate | jq .
+omni-cli --idl examples/all_type_example/sensor_service.bidl sub SensorUpdate
+omni-cli --idl examples/all_type_example/sensor_service.bidl sub SensorUpdate | jq .
 ```
 
 ---
 
-### 7. watch - 观察业务接口 I/O
+### 8. watch - 观察业务接口 I/O
 
 按 PID 观察 runtime 的 IDL 业务接口输入/输出。watch 数据面复用 OmniBinder 既有 topic 数据通道：同机自动使用 SHM，跨机自动使用 TCP；ServiceManager 只负责控制面启动/停止。
 
@@ -459,9 +500,9 @@ NAME                     INSTANCE_ID          HOST_ID                          E
 SensorService            ttyUSB0              0cee7b0ae232461ba25df5376b29b46b 127.0.0.1:35451       ONLINE
 SensorService            ttyUSB1              0cee7b0ae232461ba25df5376b29b46b 127.0.0.1:35452       ONLINE
 
-Multiple instances found; not selecting one automatically. Use --instance-id <id> [--host-id <id>] to inspect a specific instance.
+Multiple instances found; not selecting one automatically. Use --id <id> to inspect a specific instance.
 
-$ omni-cli info SensorService --instance-id ttyUSB1
+$ omni-cli info SensorService --id ttyUSB1
 # （表格同上）
 Instance: instance_id="ttyUSB1" host_id="0cee7b0ae232461ba25df5376b29b46b" endpoint=127.0.0.1:35452
   ...接口与方法定义...
@@ -471,14 +512,14 @@ Instance: instance_id="ttyUSB1" host_id="0cee7b0ae232461ba25df5376b29b46b" endpo
 
 ```bash
 # 只调 ttyUSB0
-$ omni-cli call SensorService GetLatestData --instance-id ttyUSB0
+$ omni-cli call SensorService GetLatestData --id ttyUSB0
 Target instance: instance_id="ttyUSB0" host_id="0cee7b0ae232461ba25df5376b29b46b" endpoint=127.0.0.1:35451
 Calling SensorService.GetLatestData() ...
 Response (status=OK, 38 bytes, 0.75 ms):
   Hex: 01 00 00 00 ...
 
-# 只调 ttyUSB1（跨主机同名时再加 --host-id 消歧）
-$ omni-cli call SensorService GetLatestData --instance-id ttyUSB1
+# 只调 ttyUSB1
+$ omni-cli call SensorService GetLatestData --id ttyUSB1
 Target instance: instance_id="ttyUSB1" host_id="0cee7b0ae232461ba25df5376b29b46b" endpoint=127.0.0.1:35452
 Calling SensorService.GetLatestData() ...
 Response (status=OK, 38 bytes, 0.74 ms):
@@ -490,7 +531,7 @@ Response (status=OK, 38 bytes, 0.74 ms):
 ```bash
 $ omni-cli call SensorService GetLatestData
 No instance selector given; using deterministic first instance: instance_id="ttyUSB0" host_id="0cee7b0ae232461ba25df5376b29b46b" endpoint=127.0.0.1:35451
-  Hint: use --instance-id <id> [--host-id <id>] to target another instance.
+  Hint: use --id <id> to target another instance.
 Calling SensorService.GetLatestData() ...
 ```
 
@@ -555,7 +596,7 @@ Calling SensorService.GetLatestData() ...
 ### 连接远程 ServiceManager
 
 ```bash
-omni-cli -h 192.168.1.100 -p 9900 list
+omni-cli --ip 192.168.1.100 --port 9900 list
 ```
 
 ### 使用相对路径的 IDL 文件

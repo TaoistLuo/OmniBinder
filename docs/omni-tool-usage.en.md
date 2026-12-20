@@ -13,7 +13,7 @@
 - list all online service instances (service name / `instance_id` / `host_id` / `host:port`)
 - list online runtimes / PIDs
 - enumerate every instance of a service name and inspect its interfaces and method signatures
-- invoke a method on a specific logical instance by `instance_id` (`--host-id` is compatibility/diagnostic only)
+- invoke a method on a specific logical instance by `instance_id`
 - display call latency statistics
 - set runtime log levels by PID
 - watch IDL business interface input/output by PID
@@ -39,18 +39,19 @@ omni-cli [options] <command> [args]
 
 | Option | Description | Default |
 |---|---|---|
-| `-h, --host <addr>` | ServiceManager address | `127.0.0.1` |
-| `-p, --port <port>` | ServiceManager port | `9900` |
+| `-h, --help` | Show help | - |
+| `--ip <addr>` | ServiceManager address (IP or hostname) | `127.0.0.1` |
+| `--port <port>` | ServiceManager port | `9900` |
 | `--idl <file.bidl>` | IDL file path (enables JSON support) | none |
-| `--instance-id <id>` | Target instance id (`info` / `call`); `--instance-id ''` selects the default instance | none (see each command) |
-| `--host-id <id>` | Board-level host id of the target instance, combined with `--instance-id` for exact selection | none (see each command) |
-| `--help` | Show help | - |
+| `--id <id>` | Target logical instance `instance_id` (`info` / `call` / `pre-code`); `--id ''` selects the default instance | none (see each command) |
+| `--pid <pid>` | Runtime PID (`log` / `watch`) | none |
+| `--level <F\|E\|W\|I\|D\|V\|O>` | Log level (`log-set`) | none |
+| `--filter <name>` | Filter for `watch` | none |
 
-> `--instance-id` / `--host-id` are **instance selectors** with uniform semantics:
-> - only `--instance-id`: match the unique `instance_id` under that service name; if several `host_id` values match, it errors and asks for `--host-id`.
-> - only `--host-id`: match the unique instance on that `host_id`; if that host has more than one same-name instance, it errors and asks for `--instance-id`.
-> - recommended: `--instance-id` only; `--host-id` is compatibility/diagnostic and does not participate in logical identity.
-> - neither: `call` uses the **deterministic first instance** and says so in the output; `info` only enumerates when there are multiple instances and never picks one silently.
+> `--id` is the only **instance selector**: it matches the unique logical instance under that service name.
+> - `--id ''` selects the default instance explicitly.
+> - without `--id`: `call` / `pre-code` use the **deterministic first instance** and say so in the output; `info` only enumerates when there are multiple instances and never picks one silently.
+> - `host_id` is shown in `list` / `info` output as placement metadata only and is not part of instance selection; `--ip` / `--port` select the ServiceManager connection.
 
 ### Available commands
 
@@ -58,10 +59,11 @@ omni-cli [options] <command> [args]
 |---|---|
 | `list` | List all online service instances |
 | `ps` | List online runtime PIDs, roles, log levels, and services |
-| `info <service> [--instance-id <id>] [--host-id <id>]` | Enumerate instances and show the selected instance's interfaces |
-| `call <service> <method> [params] [--instance-id <id>] [--host-id <id>]` | Invoke a method on the selected instance |
-| `log set --pid <pid> --level <F\|E\|W\|I\|D\|V\|O>` | Set a runtime log level by PID |
-| `subscribe <topic>` | Subscribe to a topic and print each message as formatted JSON (requires `--idl`) |
+| `info <service> [--id <id>]` | Enumerate instances and show the selected instance's interfaces |
+| `call <service> <method> [params] [--id <id>]` | Invoke a method on the selected instance |
+| `pre-code <service> <method>` | Print a copyable, editable `call` command with an IDL template (requires `--idl`) |
+| `log-set --pid <pid> --level <F\|E\|W\|I\|D\|V\|O>` | Set a runtime log level by PID (alias: `log set`) |
+| `sub <topic>` | Subscribe to a topic and print each message as formatted JSON (requires `--idl`; alias: `subscribe`) |
 | `watch --pid <pid> --idl <file.bidl> [--filter <name>]` | Watch business interface I/O from a runtime PID |
 
 ---
@@ -99,7 +101,7 @@ NavigationService        (default)            0cee7b0ae232461ba25df5376b29b46b 1
 Total: 3 service instances online
 ```
 
-> Same-name instances with different `instance_id` are listed side by side; an empty `instance_id` shows as `(default)` and can be selected exactly with `--instance-id ''`.
+> Same-name instances with different `instance_id` are listed side by side; an empty `instance_id` shows as `(default)` and can be selected exactly with `--id ''`.
 
 ---
 
@@ -130,16 +132,16 @@ The `PROCESS` column is the executable name reported by the runtime at startup. 
 Enumerates every instance of a service name, then shows the interfaces and method definitions of the selected instance.
 
 ```bash
-omni-cli info <service_name> [--instance-id <id>] [--host-id <id>]
+omni-cli info <service_name> [--id <id>]
 ```
 
 Behavior:
 
 1. First enumerate all instances of the name (same columns as `list`).
-2. If `--instance-id` / `--host-id` is given, resolve the unique target instance and show its interfaces.
+2. If `--id` is given, resolve the unique target instance and show its interfaces.
 3. If no selector is given:
    - one instance: show its interfaces directly and label it on the `Instance:` line.
-   - several instances: **only enumerate, never pick silently**, and hint to use `--instance-id` / `--host-id`.
+   - several instances: **only enumerate, never pick silently**, and hint to use `--id`.
 
 The Published Topics section is always printed before interfaces:
 
@@ -185,7 +187,7 @@ NAME                     INSTANCE_ID          HOST_ID                          E
 SensorService            ttyUSB0              0cee7b0ae232461ba25df5376b29b46b 127.0.0.1:35451       ONLINE
 SensorService            ttyUSB1              0cee7b0ae232461ba25df5376b29b46b 127.0.0.1:35452       ONLINE
 
-Multiple instances found; not selecting one automatically. Use --instance-id <id> [--host-id <id>] to inspect a specific instance.
+Multiple instances found; not selecting one automatically. Use --id <id> to inspect a specific instance.
 ```
 
 #### 3.3 IDL-aware mode with a selected instance
@@ -193,7 +195,7 @@ Multiple instances found; not selecting one automatically. Use --instance-id <id
 Expands full field definitions for structs:
 
 ```bash
-$ omni-cli --idl examples/all_type_example/sensor_service.bidl info SensorService --instance-id ttyUSB1
+$ omni-cli --idl examples/all_type_example/sensor_service.bidl info SensorService --id ttyUSB1
 Service: SensorService
 NAME                     INSTANCE_ID          HOST_ID                          ENDPOINT              STATUS
 ------------------------ -------------------- -------------------------------- --------------------- ------
@@ -236,15 +238,15 @@ Notes:
 
 ### 4. `call`
 
-Invokes a method on a logical service instance. The instance selector is a first-class argument: `omni-cli` enumerates the name's instances, resolves the target by `instance_id` (`--host-id` is compatibility/diagnostic), then establishes a data-plane direct connection with `connectServiceInstance`.
+Invokes a method on a logical service instance. `omni-cli` enumerates the name's instances, resolves the target purely by `instance_id`, then establishes a data-plane direct connection with `connectServiceInstance`.
 
 ```bash
-omni-cli call <service> <method> [params] [--instance-id <id>] [--host-id <id>]
+omni-cli call <service> <method> [params] [--id <id>]
 ```
 
 Instance selection semantics:
 
-- with `--instance-id` (optionally `--host-id`): invoke the exactly matched instance; a missing or ambiguous match (same name across hosts) is reported as an error.
+- with `--id`: invoke the exactly matched instance; a missing match or duplicate logical identity (invalid configuration) is reported as an error.
 - with no selector: invoke the **deterministic first instance** (the same one as the first `list` row) and print which instance was actually hit on the first output line.
 
 #### 4.1 Hex mode
@@ -253,7 +255,7 @@ Use a hex string as input and get hex output.
 
 ```bash
 # explicit instance (no-arg method)
-$ omni-cli call SensorService GetLatestData --instance-id ttyUSB1
+$ omni-cli call SensorService GetLatestData --id ttyUSB1
 Target instance: instance_id="ttyUSB1" host_id="0cee7b0ae232461ba25df5376b29b46b" endpoint=127.0.0.1:35452
 Calling SensorService.GetLatestData() ...
   interface_id = 0xa112646d
@@ -264,7 +266,7 @@ Response (status=OK, 38 bytes, 0.75 ms):
 # no selector: deterministic first instance, reported explicitly
 $ omni-cli call SensorService ResetSensor 01000000
 No instance selector given; using deterministic first instance: instance_id="ttyUSB0" host_id="0cee7b0ae232461ba25df5376b29b46b" endpoint=127.0.0.1:35451
-  Hint: use --instance-id <id> [--host-id <id>] to target another instance.
+  Hint: use --id <id> to target another instance.
 Calling SensorService.ResetSensor() ...
   interface_id = 0xa112646d
   method_id    = 0x7f2b95ee
@@ -277,14 +279,14 @@ Response (status=OK, 0 bytes, 0.61 ms):
 Use IDL type information to encode input. Decodable non-`void` responses are formatted as JSON; otherwise output falls back to hex (with a warning when decoding fails).
 
 ```bash
-omni-cli --idl <file.bidl> call <service> <method> [json_params] [--instance-id <id>] [--host-id <id>]
+omni-cli --idl <file.bidl> call <service> <method> [json_params] [--id <id>]
 ```
 
 Examples:
 
 **Example 1: no-argument method**
 ```bash
-$ omni-cli --idl examples/all_type_example/sensor_service.bidl call SensorService GetLatestData --instance-id ttyUSB1
+$ omni-cli --idl examples/all_type_example/sensor_service.bidl call SensorService GetLatestData --id ttyUSB1
 Target instance: instance_id="ttyUSB1" host_id="0cee7b0ae232461ba25df5376b29b46b" endpoint=127.0.0.1:35452
 Calling SensorService.GetLatestData() ...
   interface_id = 0xa112646d
@@ -302,7 +304,7 @@ Response (status=OK, 38 bytes, 0.81 ms):
 **Example 2: struct parameter**
 ```bash
 $ omni-cli --idl examples/all_type_example/sensor_service.bidl call SensorService SetThreshold \
-  '{"command_type":1,"target":"sensor1","value":100}' --instance-id ttyUSB1
+  '{"command_type":1,"target":"sensor1","value":100}' --id ttyUSB1
 Target instance: instance_id="ttyUSB1" host_id="0cee7b0ae232461ba25df5376b29b46b" endpoint=127.0.0.1:35452
 Calling SensorService.SetThreshold() ...
   interface_id = 0xa112646d
@@ -317,7 +319,7 @@ Response (status=OK, 10 bytes, 0.47 ms):
 
 **Example 3: scalar parameter**
 ```bash
-$ omni-cli --idl examples/all_type_example/sensor_service.bidl call SensorService ResetSensor 1 --instance-id ttyUSB0
+$ omni-cli --idl examples/all_type_example/sensor_service.bidl call SensorService ResetSensor 1 --id ttyUSB0
 Target instance: instance_id="ttyUSB0" host_id="0cee7b0ae232461ba25df5376b29b46b" endpoint=127.0.0.1:35451
 Calling SensorService.ResetSensor() ...
   interface_id = 0xa112646d
@@ -338,12 +340,49 @@ Notes:
 
 ---
 
-### 5. `log set`
+### 5. `pre-code` - generate a copyable RPC call command
+
+Uses the runtime service instance information and `--idl` definitions to print a complete
+`omni-cli ... call ...` command with host, port, IDL, target `instance_id` and an argument
+template. On success **stdout contains only that single command line** (errors go to stderr);
+copy it into a terminal, edit the values and run it.
+
+**Syntax:**
+```bash
+omni-cli [global options] pre-code <service> <method>
+```
+
+- Requires `--idl <file.bidl>`;
+- Accepts `--id <id>` like `call`; without it, resolves the deterministic first instance and writes the actual `instance_id` into the command;
+- The generated command explicitly includes `--ip`, `--port`, `--idl`, `--id` and `call`; a default instance is written as `--id ''`;
+- IDL argument templates are generated recursively:
+  - `bool` → `false`, numeric types → `0`
+  - struct `string` fields → `""`; top-level scalar `string` → non-empty placeholder `text` (so it is not treated as a missing argument)
+  - `array<T>` → one sample element (e.g. `[0]`); elements that cannot be encoded as JSON (such as `bytes` or recursive structures) degrade to `[]`
+  - a struct with a direct `bytes` field cannot be encoded in JSON mode; the command reports an error and exits non-zero
+- All command arguments are safely quoted for a POSIX shell.
+
+**Example:**
+```bash
+$ omni-cli --idl examples/all_type_example/sensor_service.bidl --id ttyUSB1 pre-code SensorService SetThreshold
+omni-cli --ip 127.0.0.1 --port 9900 --idl examples/all_type_example/sensor_service.bidl --id ttyUSB1 call SensorService SetThreshold '{"command_type":0,"target":"","value":0}'
+
+# Copy the generated command, edit the JSON values and run it
+$ omni-cli --ip 127.0.0.1 --port 9900 --idl examples/all_type_example/sensor_service.bidl --id ttyUSB1 call SensorService SetThreshold '{"command_type":1,"target":"sensor1","value":100}'
+```
+
+**Notes:**
+- `pre-code` connects to the ServiceManager to resolve online instances and method metadata; it does not send an RPC;
+- if runtime method metadata has empty `param_types` while the IDL method declares a parameter, it fails rather than emitting a command with missing arguments.
+
+---
+
+### 6. `log-set` (alias: `log set`)
 
 Sets the log level of a runtime by PID. Use `omni-cli ps` to find the PID.
 
 ```bash
-omni-cli log set --pid <pid> --level <F|E|W|I|D|V|O>
+omni-cli log-set --pid <pid> --level <F|E|W|I|D|V|O>
 ```
 
 Levels: `F` fatal, `E` error, `W` warn, `I` info, `D` debug, `V` verbose, `O` off.
@@ -351,17 +390,17 @@ Levels: `F` fatal, `E` error, `W` warn, `I` info, `D` debug, `V` verbose, `O` of
 Example:
 
 ```bash
-omni-cli log set --pid 12345 --level D
+omni-cli log-set --pid 12345 --level D
 ```
 
 ---
 
-### 6. `subscribe`
+### 7. `sub` (alias: `subscribe`)
 
 Subscribes to a topic defined in the IDL. Every received message is printed as formatted JSON on **stdout**; logs and subscription status go to **stderr**, so stdout can be piped directly to `jq` or another program.
 
 ```bash
-omni-cli --idl <file.bidl> subscribe <topic>
+omni-cli --idl <file.bidl> sub <topic>
 ```
 
 - `--idl` is required, and the topic must exist in the IDL.
@@ -399,13 +438,13 @@ Output envelope:
 Example:
 
 ```bash
-omni-cli --idl examples/all_type_example/sensor_service.bidl subscribe SensorUpdate
-omni-cli --idl examples/all_type_example/sensor_service.bidl subscribe SensorUpdate | jq .
+omni-cli --idl examples/all_type_example/sensor_service.bidl sub SensorUpdate
+omni-cli --idl examples/all_type_example/sensor_service.bidl sub SensorUpdate | jq .
 ```
 
 ---
 
-### 7. `watch`
+### 8. `watch`
 
 Watches IDL business interface input/output from a runtime PID. The watch data path reuses OmniBinder's normal topic data channel: same-machine traffic uses SHM automatically, while cross-machine traffic uses TCP. ServiceManager is only used for start/stop control.
 
@@ -463,9 +502,9 @@ NAME                     INSTANCE_ID          HOST_ID                          E
 SensorService            ttyUSB0              0cee7b0ae232461ba25df5376b29b46b 127.0.0.1:35451       ONLINE
 SensorService            ttyUSB1              0cee7b0ae232461ba25df5376b29b46b 127.0.0.1:35452       ONLINE
 
-Multiple instances found; not selecting one automatically. Use --instance-id <id> [--host-id <id>] to inspect a specific instance.
+Multiple instances found; not selecting one automatically. Use --id <id> to inspect a specific instance.
 
-$ omni-cli info SensorService --instance-id ttyUSB1
+$ omni-cli info SensorService --id ttyUSB1
 # (same table)
 Instance: instance_id="ttyUSB1" host_id="0cee7b0ae232461ba25df5376b29b46b" endpoint=127.0.0.1:35452
   ...interfaces and method definitions...
@@ -475,14 +514,14 @@ Instance: instance_id="ttyUSB1" host_id="0cee7b0ae232461ba25df5376b29b46b" endpo
 
 ```bash
 # only ttyUSB0
-$ omni-cli call SensorService GetLatestData --instance-id ttyUSB0
+$ omni-cli call SensorService GetLatestData --id ttyUSB0
 Target instance: instance_id="ttyUSB0" host_id="0cee7b0ae232461ba25df5376b29b46b" endpoint=127.0.0.1:35451
 Calling SensorService.GetLatestData() ...
 Response (status=OK, 38 bytes, 0.75 ms):
   Hex: 01 00 00 00 ...
 
-# only ttyUSB1 (add --host-id when the same instance_id exists on another host)
-$ omni-cli call SensorService GetLatestData --instance-id ttyUSB1
+# only ttyUSB1
+$ omni-cli call SensorService GetLatestData --id ttyUSB1
 Target instance: instance_id="ttyUSB1" host_id="0cee7b0ae232461ba25df5376b29b46b" endpoint=127.0.0.1:35452
 Calling SensorService.GetLatestData() ...
 Response (status=OK, 38 bytes, 0.74 ms):
@@ -494,7 +533,7 @@ Response (status=OK, 38 bytes, 0.74 ms):
 ```bash
 $ omni-cli call SensorService GetLatestData
 No instance selector given; using deterministic first instance: instance_id="ttyUSB0" host_id="0cee7b0ae232461ba25df5376b29b46b" endpoint=127.0.0.1:35451
-  Hint: use --instance-id <id> [--host-id <id>] to target another instance.
+  Hint: use --id <id> to target another instance.
 Calling SensorService.GetLatestData() ...
 ```
 
@@ -553,7 +592,7 @@ For a scalar string, pass one raw shell argument such as `'hello world'`; do not
 ### Connect to a remote ServiceManager
 
 ```bash
-omni-cli -h 192.168.1.100 -p 9900 list
+omni-cli --ip 192.168.1.100 --port 9900 list
 ```
 
 ### Use a relative IDL path

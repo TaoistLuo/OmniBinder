@@ -74,7 +74,7 @@ public:
      * @param[in] package topic 所属包
      * @param[out] json 解码输出
      * @return 成功返回 true
-     * @note 用于 omni-cli subscribe 的 JSON 输出
+     * @note 用于 omni-cli sub 的 JSON 输出
      */
     bool decodeTopicFromBuffer(omnibinder::Buffer& buf, const omnic::TopicDef& topic,
                                const std::string& package, simple_json::Value& json);

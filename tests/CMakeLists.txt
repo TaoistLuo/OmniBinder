@@ -250,6 +250,24 @@ else()
 endif()
 add_test(NAME test_omni_cli_type_codec COMMAND test_omni_cli_type_codec)
 
+# pre-code 模板生成与调用命令拼接单元测试（纯内存，不依赖文件系统/平台 API）。
+add_executable(test_omni_cli_pre_code
+    test_omni_cli_pre_code.cpp
+    ${CMAKE_SOURCE_DIR}/tools/omni_cli/pre_code.cpp
+    ${CMAKE_SOURCE_DIR}/tools/omni_cli/simple_json.cpp
+    ${CMAKE_SOURCE_DIR}/tools/omni_cli/type_resolver.cpp
+    ${CMAKE_SOURCE_DIR}/tools/omni_idlc/lexer.cpp
+    ${CMAKE_SOURCE_DIR}/tools/omni_idlc/parser.cpp
+    ${CMAKE_SOURCE_DIR}/tools/omni_idlc/semantic_validator.cpp
+)
+target_include_directories(test_omni_cli_pre_code PRIVATE
+    ${CMAKE_SOURCE_DIR}/tools/omni_cli
+    ${CMAKE_SOURCE_DIR}/tools/omni_idlc
+    ${CMAKE_SOURCE_DIR}/include
+)
+target_link_libraries(test_omni_cli_pre_code PRIVATE gtest gtest_main)
+add_test(NAME test_omni_cli_pre_code COMMAND test_omni_cli_pre_code)
+
 add_executable(test_idl_mismatch test_idl_mismatch.cpp)
 target_link_libraries(test_idl_mismatch PRIVATE omnibinder_static gtest gtest_main)
 add_dependencies(test_idl_mismatch service_manager)

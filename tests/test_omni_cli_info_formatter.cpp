@@ -19,11 +19,8 @@ omni_cli::ServiceInstanceView makeInstance(const std::string& name,
     return view;
 }
 
-omni_cli::InstanceSelector makeSelector(bool host_id_set, const std::string& host_id,
-                                        bool instance_id_set, const std::string& instance_id) {
+omni_cli::InstanceSelector makeSelector(bool instance_id_set, const std::string& instance_id) {
     omni_cli::InstanceSelector selector;
-    selector.host_id_set = host_id_set;
-    selector.host_id = host_id;
     selector.instance_id_set = instance_id_set;
     selector.instance_id = instance_id;
     return selector;
@@ -136,7 +133,7 @@ TEST(OmniCliInstanceModelTest, EscapesInstanceFieldsInRows) {
     EXPECT_EQ(row.find('\x0A'), row.size() - 1) << "only the trailing newline may be a raw LF";
 }
 
-TEST(OmniCliInstanceModelTest, SelectsInstanceByIdAndHost) {
+TEST(OmniCliInstanceModelTest, SelectsInstanceById) {
     std::vector<omni_cli::ServiceInstanceView> instances;
     instances.push_back(makeInstance("Svc", "host-a", "inst-a", "10.0.0.1", 1));
     instances.push_back(makeInstance("Svc", "host-b", "inst-b", "10.0.0.2", 2));
@@ -145,26 +142,9 @@ TEST(OmniCliInstanceModelTest, SelectsInstanceByIdAndHost) {
     std::string error;
 
     EXPECT_EQ(omni_cli::selectInstance(
-                  instances, makeSelector(false, "", true, "inst-b"), selected, error), 0);
+                  instances, makeSelector(true, "inst-b"), selected, error), 0);
     EXPECT_EQ(selected.instance_id, "inst-b");
     EXPECT_TRUE(error.empty());
-
-    EXPECT_EQ(omni_cli::selectInstance(
-                  instances, makeSelector(true, "host-a", true, "inst-a"), selected, error), 0);
-    EXPECT_EQ(selected.host_id, "host-a");
-    EXPECT_EQ(selected.instance_id, "inst-a");
-}
-
-TEST(OmniCliInstanceModelTest, SelectsInstanceByHostOnlyWhenUnique) {
-    std::vector<omni_cli::ServiceInstanceView> instances;
-    instances.push_back(makeInstance("Svc", "host-a", "inst-a", "10.0.0.1", 1));
-    instances.push_back(makeInstance("Svc", "host-b", "inst-b", "10.0.0.2", 2));
-
-    omni_cli::ServiceInstanceView selected;
-    std::string error;
-    EXPECT_EQ(omni_cli::selectInstance(
-                  instances, makeSelector(true, "host-b", false, ""), selected, error), 0);
-    EXPECT_EQ(selected.instance_id, "inst-b");
 }
 
 TEST(OmniCliInstanceModelTest, RejectsAmbiguousInstanceSelection) {
@@ -175,15 +155,10 @@ TEST(OmniCliInstanceModelTest, RejectsAmbiguousInstanceSelection) {
     omni_cli::ServiceInstanceView selected;
     std::string error;
     EXPECT_EQ(omni_cli::selectInstance(
-                  instances, makeSelector(false, "", true, "dev-a"), selected, error), 2);
+                  instances, makeSelector(true, "dev-a"), selected, error), 2);
     EXPECT_NE(error.find("multiple instances match"), std::string::npos);
-    EXPECT_NE(error.find("--host-id"), std::string::npos);
-
-    std::vector<omni_cli::ServiceInstanceView> same_host;
-    same_host.push_back(makeInstance("Svc", "host-a", "inst-a", "10.0.0.1", 1));
-    same_host.push_back(makeInstance("Svc", "host-a", "inst-b", "10.0.0.2", 2));
-    EXPECT_EQ(omni_cli::selectInstance(
-                  same_host, makeSelector(true, "host-a", false, ""), selected, error), 2);
+    EXPECT_NE(error.find("duplicate logical identity"), std::string::npos);
+    EXPECT_EQ(error.find("--host"), std::string::npos);
 }
 
 TEST(OmniCliInstanceModelTest, RejectsUnknownInstanceSelection) {
@@ -193,7 +168,7 @@ TEST(OmniCliInstanceModelTest, RejectsUnknownInstanceSelection) {
     omni_cli::ServiceInstanceView selected;
     std::string error;
     EXPECT_EQ(omni_cli::selectInstance(
-                  instances, makeSelector(false, "", true, "missing"), selected, error), 1);
+                  instances, makeSelector(true, "missing"), selected, error), 1);
     EXPECT_NE(error.find("no instance matches"), std::string::npos);
     EXPECT_NE(error.find("missing"), std::string::npos);
 }
@@ -206,7 +181,7 @@ TEST(OmniCliInstanceModelTest, DefaultsToDeterministicFirstInstance) {
     omni_cli::ServiceInstanceView selected;
     std::string error;
     EXPECT_EQ(omni_cli::selectInstance(
-                  instances, makeSelector(false, "", false, ""), selected, error), 0);
+                  instances, makeSelector(false, ""), selected, error), 0);
     EXPECT_EQ(selected.instance_id, "inst-a");
     EXPECT_EQ(selected.host_id, "host-a");
 }
@@ -233,11 +208,11 @@ TEST(OmniCliInstanceModelTest, FormatsCallTargetNotice) {
     EXPECT_EQ(omni_cli::formatCallTargetNotice(target, false),
               "No instance selector given; using deterministic first instance: "
               "instance_id=\"ttyUSB1\" host_id=\"board-b\" endpoint=10.0.0.2:35452"
-              "\n  Hint: use --instance-id <id> [--host-id <id>] to target another instance.");
+              "\n  Hint: use --id <id> to target another instance.");
 }
 
 TEST(OmniCliInstanceModelTest, FormatsSelectionHintForMultiInstanceInfo) {
     EXPECT_EQ(omni_cli::formatInstanceSelectionHint(),
               "Multiple instances found; not selecting one automatically. "
-              "Use --instance-id <id> [--host-id <id>] to inspect a specific instance.\n");
+              "Use --id <id> to inspect a specific instance.\n");
 }

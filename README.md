@@ -354,6 +354,9 @@ cmake --build build/example_artifacts_c -j$(nproc)
 # 查看服务接口（展开字段定义）
 ./build/target/bin/omni-cli --idl examples/all_type_example/sensor_service.bidl info SensorService
 
+# 生成可直接复制修改的调用命令与参数模板
+./build/target/bin/omni-cli --idl examples/all_type_example/sensor_service.bidl pre-code SensorService SetThreshold
+
 # 调用接口（JSON 输入/输出）
 ./build/target/bin/omni-cli --idl examples/all_type_example/sensor_service.bidl call SensorService GetLatestData
 

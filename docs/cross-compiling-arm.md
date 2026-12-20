@@ -358,7 +358,7 @@ cmake --build . -j$(nproc)
 - `omni-cli ps`
 - `omni-cli info`
 - `omni-cli call`
-- `omni-cli log set --pid <pid> --level <F|E|W|I|D|V|O>`
+- `omni-cli log-set --pid <pid> --level <F|E|W|I|D|V|O>`
 - `omni-cli watch --pid <pid> --idl <file.bidl>`
 
 那就需要把 `omni-cli` 一并交叉编译到目标板。

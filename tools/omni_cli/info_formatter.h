@@ -64,15 +64,14 @@ struct ServiceInstanceView {
     ServiceInstanceView() : port(0) {}
 };
 
-/* @brief 实例选择器：对应命令行 --instance-id / --host-id 的显式选择
- * @note  记录字段是否被显式提供，以区分"未指定实例"与"指定空 instance_id"（默认实例）。 */
+/* @brief 实例选择器：对应命令行 --id 的显式选择
+ * @note  记录是否显式提供 --id，以区分"未指定实例"与"指定空 instance_id"（默认实例）。
+ *        host_id 只是展示/传输元数据，不参与实例选择。 */
 struct InstanceSelector {
-    bool        host_id_set;      // 是否显式提供 --host-id
-    bool        instance_id_set;  // 是否显式提供 --instance-id
-    std::string host_id;
+    bool        instance_id_set;  // 是否显式提供 --id
     std::string instance_id;
 
-    InstanceSelector() : host_id_set(false), instance_id_set(false) {}
+    InstanceSelector() : instance_id_set(false) {}
 };
 
 /* @brief 渲染实例字段：空 instance_id 显示为 (default) */
@@ -110,12 +109,12 @@ int selectInstance(const std::vector<ServiceInstanceView>& instances,
 std::string formatInstanceIdentity(const ServiceInstanceView& instance);
 
 /* @brief 渲染 info 在"多实例但未选择"时的提示
- * @return 提示文本（以换行结尾），要求用户用 --instance-id / --host-id 指定实例 */
+ * @return 提示文本（以换行结尾），要求用户用 --id 指定实例 */
 std::string formatInstanceSelectionHint();
 
 /* @brief 渲染 call 命令的目标实例说明
  * @param[in] instance          实际调用的目标实例
- * @param[in] explicit_selection 是否由 --instance-id/--host-id 显式指定
+ * @param[in] explicit_selection 是否由 --id 显式指定
  * @return 显式时以 "Target instance:" 开头；未指定时说明将使用确定性第一实例并给出提示 */
 std::string formatCallTargetNotice(const ServiceInstanceView& instance,
                                    bool explicit_selection);

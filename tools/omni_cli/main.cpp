@@ -5,6 +5,7 @@
 #include "type_resolver.h"
 #include "info_formatter.h"
 #include "watch_monitor.h"
+#include "pre_code.h"
 #include "codegen.h"
 #include "lexer.h"
 #include "parser.h"
@@ -25,35 +26,46 @@ static omnic::ParseContext* g_parse_ctx = NULL;
 static std::string g_idl_package;
 
 static void printUsage(const char* prog) {
-    printf("Usage: %s [options] <command> [args]\n\n", prog);
-    printf("Options:\n");
-    printf("  -h, --host <addr>   ServiceManager address (default: 127.0.0.1)\n");
-    printf("  -p, --port <port>   ServiceManager port (default: 9900)\n");
-    printf("  --idl <file.bidl>   IDL file for JSON I/O/watch/subscribe support\n");
-    printf("  --instance-id <id>  Target logical service instance (info/call)\n");
-    printf("                      instance_id is the logical identity; '' selects the\n");
-    printf("                      default instance of a name\n");
-    printf("  --host-id <id>      Compatibility/diagnostic host filter (info/call)\n");
-    printf("  --help              Show this help\n\n");
-    printf("Service identity: a service name may have many logical instances; an instance\n");
-    printf("  is (service_name, instance_id); host_id is endpoint metadata.\n");
-    printf("  `list` enumerates instances.\n\n");
-    printf("Commands:\n");
-    printf("  list                List all online service instances\n");
-    printf("  ps                  List online runtimes for --pid commands\n");
-    printf("  info <service>      Enumerate service instances and show interfaces\n");
-    printf("                      select one with --instance-id [--host-id]\n");
-    printf("  call <service> <method> [params]\n");
-    printf("                      Call a method on a specific instance\n");
-    printf("                      --instance-id [--host-id] selects it; without a selector\n");
-    printf("                      the deterministic first instance is used and reported\n");
-    printf("                      params: hex string (without --idl) or JSON (with --idl)\n");
-    printf("  log set --pid <pid> --level <F|E|W|I|D|V|O>\n");
-    printf("                      Set a runtime log level by PID\n");
-    printf("  subscribe <topic>   Subscribe to a topic and print each message as JSON\n");
-    printf("                      requires --idl; Ctrl+C stops subscription\n");
-    printf("  watch --pid <pid> --idl <file.bidl> [--filter <method|topic>]\n");
-    printf("                      Watch diagnostic data from a runtime PID\n");
+    printf("用法: %s [选项] <命令> [参数]\n", prog);
+    printf("\n");
+    printf("示例:\n");
+    printf("  omni-cli list\n");
+    printf("  omni-cli --idl sensor_service.bidl info SensorService\n");
+    printf("  omni-cli --idl sensor_service.bidl --id ttyUSB1 pre-code SensorService SetThreshold\n");
+    printf("  omni-cli --ip 192.168.1.10 --port 9900 --idl sensor_service.bidl sub SensorUpdate\n");
+    printf("\n");
+    printf("命令:\n");
+    printf("  服务发现\n");
+    printf("    list                              列出所有在线服务实例\n");
+    printf("    ps                                列出在线 runtime（PID、角色、服务）\n");
+    printf("    info <service>                    查看服务实例与接口\n");
+    printf("  调用\n");
+    printf("    pre-code <service> <method>       生成可复制修改的 call 命令（需 --idl）\n");
+    printf("    call <service> <method> [params]  调用方法（--idl 用 JSON，否则 hex；默认第一实例）\n");
+    printf("  订阅\n");
+    printf("    sub <topic>                       订阅主题输出 JSON（需 --idl；别名 subscribe）\n");
+    printf("  诊断\n");
+    printf("    log-set --pid <pid> --level <F|E|W|I|D|V|O>  按 PID 设置日志级别（别名 log set）\n");
+    printf("    watch --pid <pid> --idl <file> [--filter <name>]  观察 RPC/topic 事件\n");
+    printf("\n");
+    printf("选项:\n");
+    printf("  连接\n");
+    printf("    --ip <addr>       ServiceManager 地址（IP/主机名，默认 127.0.0.1）\n");
+    printf("    --port <port>     ServiceManager 端口（默认 9900）\n");
+    printf("  目标实例\n");
+    printf("    --id <id>         目标逻辑实例 instance_id；'' 为默认实例\n");
+    printf("  IDL\n");
+    printf("    --idl <file>      接口定义文件（启用 JSON / sub / pre-code）\n");
+    printf("  诊断\n");
+    printf("    --pid <pid>       运行时 PID（log-set / watch）\n");
+    printf("    --level <level>   F 致命 / E 错误 / W 警告 / I 信息 / D 调试 / V 详细 / O 关闭\n");
+    printf("    --filter <name>   watch 过滤：方法名 / broadcast / subscribe\n");
+    printf("  其他\n");
+    printf("    -h, --help        显示本帮助\n");
+    printf("\n");
+    printf("说明:\n");
+    printf("  实例由 (service_name, instance_id) 唯一标识；host_id 仅元数据，不参与寻址。\n");
+    printf("  选项可放在命令前或后；-h/--help 查看本帮助。\n");
 }
 
 /* @brief 将 ServiceInfo 列表转换为与 omnibinder 解耦的实例视图列表
@@ -238,7 +250,7 @@ static int cmdInfo(omnibinder::OmniRuntime& runtime, const char* service_name,
     printf("%s", omni_cli::formatInstanceTable(instances).c_str());
     printf("\n");
 
-    const bool explicit_selection = selector.host_id_set || selector.instance_id_set;
+    const bool explicit_selection = selector.instance_id_set;
     if (!explicit_selection && instances.size() > 1) {
         printf("%s", omni_cli::formatInstanceSelectionHint().c_str());
         return 0;
@@ -497,9 +509,9 @@ static void subscribe_signal_handler(int) {
  * @return 成功返回 0，失败返回 1
  * @note 需要 --idl 已解析；订阅持续到 SIGINT/SIGTERM。
  */
-static int cmdSubscribe(omnibinder::OmniRuntime& runtime, const char* topic_name) {
+static int cmdSub(omnibinder::OmniRuntime& runtime, const char* topic_name) {
     if (!g_parse_ctx) {
-        fprintf(stderr, "Error: 'subscribe' requires --idl <file.bidl>\n");
+        fprintf(stderr, "Error: 'sub' requires --idl <file.bidl>\n");
         return 1;
     }
 
@@ -576,7 +588,7 @@ static int cmdSubscribe(omnibinder::OmniRuntime& runtime, const char* topic_name
     return 0;
 }
 
-/* @brief 解析并校验 log set 的 <pid> + <level> 参数，然后调用运行时接口
+/* @brief 解析并校验 log-set 的 <pid> + <level> 参数，然后调用运行时接口
  * @param[in,out] runtime OmniRuntime 实例
  * @param[in] pid_text pid 文本
  * @param[in] level_text 日志级别文本
@@ -618,7 +630,7 @@ static int cmdCall(omnibinder::OmniRuntime& runtime, const char* service_name,
     std::vector<omni_cli::ServiceInstanceView> instances = toInstanceViews(infos);
     omni_cli::ServiceInstanceView selected;
     const omnibinder::ServiceInfo* info = NULL;
-    const bool explicit_selection = selector.host_id_set || selector.instance_id_set;
+    const bool explicit_selection = selector.instance_id_set;
     if (resolveServiceInstance(infos, instances, selector, selected, info) != 0) {
         return 1;
     }
@@ -768,6 +780,115 @@ static int cmdCall(omnibinder::OmniRuntime& runtime, const char* service_name,
     return 0;
 }
 
+/* @brief 生成可直接复制执行的 RPC 调用命令与 IDL 参数模板
+ * @param[in,out] runtime OmniRuntime 实例
+ * @param[in] program     当前程序路径（用于拼接可执行命令）
+ * @param[in] host        当前目标 ServiceManager 地址
+ * @param[in] port        当前目标 ServiceManager 端口
+ * @param[in] idl_file    当前加载的 IDL 路径
+ * @param[in] service_name 目标服务名
+ * @param[in] method_name  目标方法名
+ * @param[in] selector    实例选择器
+ * @return 成功返回 0，失败返回 1
+ * @note 成功时 stdout 仅输出一行完整调用命令，便于直接复制；
+ *       诊断/错误信息写入 stderr。
+ */
+static int cmdPreCode(omnibinder::OmniRuntime& runtime,
+                      const char* program, const char* host, uint16_t port,
+                      const char* idl_file, const char* service_name,
+                      const char* method_name,
+                      const omni_cli::InstanceSelector& selector) {
+    if (!g_parse_ctx || !idl_file) {
+        fprintf(stderr, "Error: 'pre-code' requires --idl <file.bidl>\n");
+        return 1;
+    }
+
+    std::vector<omnibinder::ServiceInfo> infos;
+    int ret = runtime.listServiceInstances(service_name, infos);
+    if (ret != 0) {
+        fprintf(stderr, "Error: Cannot list instances of service '%s': %s\n",
+                service_name,
+                omnibinder::errorCodeToString(static_cast<omnibinder::ErrorCode>(ret)));
+        return 1;
+    }
+
+    std::vector<omni_cli::ServiceInstanceView> instances = toInstanceViews(infos);
+    omni_cli::ServiceInstanceView selected;
+    const omnibinder::ServiceInfo* info = NULL;
+    if (resolveServiceInstance(infos, instances, selector, selected, info) != 0) {
+        return 1;
+    }
+
+    std::string param_type_name;
+    bool found = false;
+    for (size_t i = 0; i < info->interfaces.size() && !found; ++i) {
+        const omnibinder::InterfaceInfo& iface = info->interfaces[i];
+        for (size_t j = 0; j < iface.methods.size(); ++j) {
+            if (iface.methods[j].name == method_name) {
+                param_type_name = iface.methods[j].param_types;
+                found = true;
+                break;
+            }
+        }
+    }
+    if (!found) {
+        fprintf(stderr, "Error: Method '%s' not found in service '%s'\n",
+                method_name, service_name);
+        return 1;
+    }
+
+    omni_cli::PreCodeInvocation inv;
+    inv.program = (program && program[0]) ? program : "omni-cli";
+    inv.host = (host && host[0]) ? host : "127.0.0.1";
+    inv.port = port;
+    inv.idl_path = idl_file;
+    inv.instance_id = selected.instance_id;
+    inv.service_name = service_name;
+    inv.method_name = method_name;
+
+    if (!param_type_name.empty()) {
+        std::string error;
+        if (!omni_cli::buildMethodParamTemplateByName(
+                *g_parse_ctx, g_idl_package, param_type_name,
+                inv.param_arg, error)) {
+            fprintf(stderr, "Error: Cannot build parameter template for %s.%s(%s): %s\n",
+                    service_name, method_name, param_type_name.c_str(), error.c_str());
+            return 1;
+        }
+        inv.has_param = true;
+    } else {
+        // 手工实现的 Service 可能遗漏 MethodInfo::param_types；若 IDL 明确该方法
+        // 有参数，不能静默生成无参调用命令，直接给出可定位的错误。
+        bool ast_has_param = false;
+        for (std::map<std::string, omnic::AstFile>::const_iterator it =
+                 g_parse_ctx->loaded_packages.begin();
+             it != g_parse_ctx->loaded_packages.end() && !ast_has_param; ++it) {
+            const omnic::AstFile& ast = it->second;
+            for (size_t si = 0; si < ast.services.size() && !ast_has_param; ++si) {
+                const omnic::ServiceDef& svc = ast.services[si];
+                if (svc.name != service_name) continue;
+                for (size_t mi = 0; mi < svc.methods.size(); ++mi) {
+                    if (svc.methods[mi].name == method_name && svc.methods[mi].has_param) {
+                        ast_has_param = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (ast_has_param) {
+            fprintf(stderr,
+                    "Error: Service '%s' method '%s' expects a parameter, but runtime "
+                    "method metadata has no parameter type; rebuild the service stub "
+                    "or register MethodInfo with param_types\n",
+                    service_name, method_name);
+            return 1;
+        }
+    }
+
+    printf("%s\n", omni_cli::formatPreCodeCommand(inv).c_str());
+    return 0;
+}
+
 /* @brief 判断参数是否形如负数字面量（作为位置参数而非选项）
  * @param[in] arg 参数
  * @return 是负数形式返回 true
@@ -784,25 +905,27 @@ int main(int argc, char* argv[]) {
     const char* level_arg = NULL;
     const char* diag_filter = NULL;
     const char* instance_id_arg = NULL;
-    const char* host_id_arg = NULL;
     const char* positional[5] = {NULL, NULL, NULL, NULL, NULL};
     int pos_count = 0;
     
     // 解析命令行参数；未知选项显式报错，避免被静默吞成位置参数
     for (int i = 1; i < argc; ++i) {
         const char* arg = argv[i];
-        const bool needs_value = strcmp(arg, "-h") == 0 || strcmp(arg, "--host") == 0
-            || strcmp(arg, "-p") == 0 || strcmp(arg, "--port") == 0
-            || strcmp(arg, "--idl") == 0 || strcmp(arg, "--pid") == 0
-            || strcmp(arg, "--level") == 0 || strcmp(arg, "--filter") == 0
-            || strcmp(arg, "--instance-id") == 0 || strcmp(arg, "--host-id") == 0;
+        const bool needs_value = strcmp(arg, "--ip") == 0
+            || strcmp(arg, "--port") == 0
+            || strcmp(arg, "--idl") == 0 || strcmp(arg, "--id") == 0
+            || strcmp(arg, "--pid") == 0
+            || strcmp(arg, "--level") == 0 || strcmp(arg, "--filter") == 0;
         if (needs_value && i + 1 >= argc) {
             fprintf(stderr, "Error: option %s requires a value\n", arg);
             return 1;
         }
-        if (strcmp(arg, "-h") == 0 || strcmp(arg, "--host") == 0) {
+        if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
+            printUsage(argv[0]);
+            return 0;
+        } else if (strcmp(arg, "--ip") == 0) {
             host = argv[++i];
-        } else if (strcmp(arg, "-p") == 0 || strcmp(arg, "--port") == 0) {
+        } else if (strcmp(arg, "--port") == 0) {
             uint32_t parsed_port = 0;
             if (!parseUint32Arg(argv[++i], parsed_port) || parsed_port < 1 || parsed_port > 65535) {
                 fprintf(stderr, "Error: invalid --port value: %s (expected 1..65535)\n", argv[i]);
@@ -811,19 +934,14 @@ int main(int argc, char* argv[]) {
             port = static_cast<uint16_t>(parsed_port);
         } else if (strcmp(arg, "--idl") == 0) {
             idl_file = argv[++i];
+        } else if (strcmp(arg, "--id") == 0) {
+            instance_id_arg = argv[++i];
         } else if (strcmp(arg, "--pid") == 0) {
             pid_arg = argv[++i];
         } else if (strcmp(arg, "--level") == 0) {
             level_arg = argv[++i];
         } else if (strcmp(arg, "--filter") == 0) {
             diag_filter = argv[++i];
-        } else if (strcmp(arg, "--instance-id") == 0) {
-            instance_id_arg = argv[++i];
-        } else if (strcmp(arg, "--host-id") == 0) {
-            host_id_arg = argv[++i];
-        } else if (strcmp(arg, "--help") == 0) {
-            printUsage(argv[0]);
-            return 0;
         } else if (arg[0] == '-' && arg[1] != '\0' && !looksLikeNegativeNumber(arg)) {
             fprintf(stderr, "Error: Unknown option: %s\n", arg);
             return 1;
@@ -858,13 +976,22 @@ int main(int argc, char* argv[]) {
             fprintf(stderr, "Error: 'call' requires <service> <method> [params]\n");
             return 1;
         }
-    } else if (strcmp(command, "subscribe") == 0) {
-        if (pos_count != 2) {
-            fprintf(stderr, "Error: 'subscribe' requires exactly one topic name\n");
+    } else if (strcmp(command, "pre-code") == 0) {
+        if (!positional[1] || !positional[2] || positional[3]) {
+            fprintf(stderr, "Error: 'pre-code' requires <service> <method>\n");
             return 1;
         }
         if (!idl_file) {
-            fprintf(stderr, "Error: 'subscribe' requires --idl <file.bidl>\n");
+            fprintf(stderr, "Error: 'pre-code' requires --idl <file.bidl>\n");
+            return 1;
+        }
+    } else if (strcmp(command, "sub") == 0 || strcmp(command, "subscribe") == 0) {
+        if (pos_count != 2) {
+            fprintf(stderr, "Error: 'sub' requires exactly one topic name\n");
+            return 1;
+        }
+        if (!idl_file) {
+            fprintf(stderr, "Error: 'sub' requires --idl <file.bidl>\n");
             return 1;
         }
     } else if (strcmp(command, "watch") == 0) {
@@ -880,9 +1007,16 @@ int main(int argc, char* argv[]) {
             fprintf(stderr, "Error: invalid --pid value: %s\n", pid_arg);
             return 1;
         }
+    } else if (strcmp(command, "log-set") == 0) {
+        if (positional[1] || !pid_arg || !level_arg) {
+            fprintf(stderr, "Error: usage: log-set --pid <pid> --level <F|E|W|I|D|V|O>\n");
+            return 1;
+        }
     } else if (strcmp(command, "log") == 0) {
-        if (!positional[1] || strcmp(positional[1], "set") != 0 || !pid_arg || !level_arg) {
-            fprintf(stderr, "Error: usage: log set --pid <pid> --level <F|E|W|I|D|V|O>\n");
+        // 兼容旧写法：log set --pid ... --level ...
+        if (!positional[1] || strcmp(positional[1], "set") != 0 || positional[2]
+            || !pid_arg || !level_arg) {
+            fprintf(stderr, "Error: usage: log-set --pid <pid> --level <F|E|W|I|D|V|O>\n");
             return 1;
         }
     } else {
@@ -932,10 +1066,6 @@ int main(int argc, char* argv[]) {
     }
     
     omni_cli::InstanceSelector instance_selector;
-    if (host_id_arg) {
-        instance_selector.host_id_set = true;
-        instance_selector.host_id = host_id_arg;
-    }
     if (instance_id_arg) {
         instance_selector.instance_id_set = true;
         instance_selector.instance_id = instance_id_arg;
@@ -966,11 +1096,14 @@ int main(int argc, char* argv[]) {
         result = cmdInfo(runtime, positional[1], instance_selector);
     } else if (strcmp(command, "call") == 0) {
         result = cmdCall(runtime, positional[1], positional[2], positional[3], instance_selector);
-    } else if (strcmp(command, "subscribe") == 0) {
-        result = cmdSubscribe(runtime, positional[1]);
+    } else if (strcmp(command, "pre-code") == 0) {
+        result = cmdPreCode(runtime, argv[0], host, port, idl_file,
+                            positional[1], positional[2], instance_selector);
+    } else if (strcmp(command, "sub") == 0 || strcmp(command, "subscribe") == 0) {
+        result = cmdSub(runtime, positional[1]);
     } else if (strcmp(command, "watch") == 0) {
         result = omni_cli::runWatchMonitor(runtime, watch_pid, diag_filter, *g_parse_ctx, g_idl_package);
-    } else if (strcmp(command, "log") == 0) {
+    } else if (strcmp(command, "log-set") == 0 || strcmp(command, "log") == 0) {
         result = cmdLogSet(runtime, pid_arg, level_arg);
     }
     

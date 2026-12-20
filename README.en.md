@@ -337,6 +337,8 @@ For the full example flow, refer to [examples/](examples/) and the [Examples Gui
 
 ```bash
 ./build/target/bin/omni-cli --idl examples/all_type_example/sensor_service.bidl info SensorService
+# Generate a copyable, editable call command with an IDL-derived argument template
+./build/target/bin/omni-cli --idl examples/all_type_example/sensor_service.bidl pre-code SensorService SetThreshold
 ./build/target/bin/omni-cli --idl examples/all_type_example/sensor_service.bidl call SensorService GetLatestData
 ./build/target/bin/omni-cli --idl examples/all_type_example/sensor_service.bidl call SensorService SetThreshold \
   '{"command_type":1,"target":"sensor1","value":100}'

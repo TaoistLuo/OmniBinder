@@ -124,27 +124,13 @@ std::string columnSeparator(const size_t* widths, size_t count) {
 
 std::string describeSelector(const InstanceSelector& selector) {
     std::ostringstream out;
-    bool first = true;
-    if (selector.instance_id_set) {
-        out << "instance_id=\"" << escapeForTerminal(selector.instance_id) << "\"";
-        first = false;
-    }
-    if (selector.host_id_set) {
-        if (!first) out << ' ';
-        out << "host_id=\"" << escapeForTerminal(selector.host_id) << "\"";
-    }
+    out << "instance_id=\"" << escapeForTerminal(selector.instance_id) << "\"";
     return out.str();
 }
 
 bool selectionMatches(const ServiceInstanceView& instance,
                       const InstanceSelector& selector) {
-    if (selector.instance_id_set && instance.instance_id != selector.instance_id) {
-        return false;
-    }
-    if (selector.host_id_set && instance.host_id != selector.host_id) {
-        return false;
-    }
-    return true;
+    return instance.instance_id == selector.instance_id;
 }
 
 std::string formatInstanceTarget(const ServiceInstanceView& instance) {
@@ -217,7 +203,7 @@ int selectInstance(const std::vector<ServiceInstanceView>& instances,
         error = "no service instances available";
         return 1;
     }
-    if (!selector.instance_id_set && !selector.host_id_set) {
+    if (!selector.instance_id_set) {
         selected = instances[0];
         return 0;
     }
@@ -237,8 +223,7 @@ int selectInstance(const std::vector<ServiceInstanceView>& instances,
     }
     if (matches > 1) {
         error = "multiple instances match " + describeSelector(selector)
-            + (selector.host_id_set ? "; add --instance-id to disambiguate"
-                                    : "; add --host-id to disambiguate");
+            + " (duplicate logical identity)";
         return 2;
     }
     return 0;
@@ -250,7 +235,7 @@ std::string formatInstanceIdentity(const ServiceInstanceView& instance) {
 
 std::string formatInstanceSelectionHint() {
     return "Multiple instances found; not selecting one automatically. "
-           "Use --instance-id <id> [--host-id <id>] to inspect a specific instance.\n";
+           "Use --id <id> to inspect a specific instance.\n";
 }
 
 std::string formatCallTargetNotice(const ServiceInstanceView& instance,
@@ -261,7 +246,7 @@ std::string formatCallTargetNotice(const ServiceInstanceView& instance,
     } else {
         out << "No instance selector given; using deterministic first instance: "
             << formatInstanceTarget(instance);
-        out << "\n  Hint: use --instance-id <id> [--host-id <id>] to target another instance.";
+        out << "\n  Hint: use --id <id> to target another instance.";
     }
     return out.str();
 }
