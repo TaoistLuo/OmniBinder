@@ -601,6 +601,7 @@ int main() {
 | [使用示例](docs/examples.md) | 完整的服务端/客户端示例、跨板通信示例 |
 | [下游 Sensor/HMI 示例](examples/artifact_examples/README.md) | 使用已构建 `lib` 与 `omni-idlc` 独立构建的 C/C++ 业务示例 |
 | [发布特性](RELEASE_FEATURES.md) | 当前版本核心能力、交付内容与适用场景 |
+| [变更日志](CHANGELOG.md) | 版本历史、2.0.0 破坏性变更与 1.2.0 → 2.0.0 升级步骤 |
 | [性能报告（默认低延迟）](docs/performance-report.md) | `start(0, nullptr)` 忙轮询的 RPC 和话题延迟数据 |
 | [性能报告（阻塞模式）](docs/performance-report-blocking.md) | 默认 `start()` 阻塞 event-loop 的延迟数据 |
 

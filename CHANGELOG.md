@@ -1,0 +1,69 @@
+# Changelog
+
+OmniBinder 版本变更记录。版本号遵循语义化版本；协议版本独立标识线协议兼容性。
+
+## 2.0.0 - 2026-12-20
+
+### 破坏性变更（升级前必读）
+
+- **线协议升级到 v2**：所有消息帧尾部新增 4 字节 CRC32C，覆盖帧头与 payload。v2 与 1.x **不兼容**，ServiceManager、所有服务端/客户端、库和工具必须整体升级。
+- **广播改为 latest-only 周期状态同步**：
+  - `MSG_BROADCAST` payload 增加发布者 `epoch`（64 位）与 `sample_seq`（64 位）；
+  - 订阅端按发布者逻辑实例独立维护 `epoch/seq`；旧 `seq` 丢弃，同 `seq` 仅 `EveryFrame` 回调，`epoch` 变化重置基线；
+  - 广播 payload 必须是完整的最新状态快照；逐条事件/命令不应依赖 latest-only 广播送达。
+- **公共 C++ API 签名变更（不保留旧签名）**：
+  - `Service::declarePublishedTopic(topic_name, idl_hash, period_ms)`；`PublishedTopicInfo` 增加 `period_ms`；
+  - `OmniRuntime::publishTopic(topic_name, idl_hash, period_ms)`；
+  - 所有 `OmniRuntime::subscribeTopic(...)` 原函数增加 `TopicCallbackMode mode` 参数；
+  - 新增 `enum class TopicCallbackMode : uint8_t { EveryFrame = 0, OnChange = 1 }`。
+- **公共 C API 签名变更**：
+  - `omni_service_add_topic(svc, topic_name, idl_hash, period_ms)`；
+  - `omni_runtime_publish_topic(runtime, topic_name, idl_hash, period_ms)`；
+  - `omni_runtime_subscribe_topic(runtime, topic_name, expected_idl_hash, mode, callback, user_data)`；
+  - 新增 `omni_topic_callback_mode_t`：`OMNI_TOPIC_CALLBACK_EVERY_FRAME` / `OMNI_TOPIC_CALLBACK_ON_CHANGE`。
+- **IDL 工具链与生成代码变更**：新增 `publishes <Topic> period <N>;` 语法；重新生成的 C/C++ Stub/Proxy 会按新签名登记周期、暴露 `TopicCallbackMode` 参数。已有工程必须用 `omni-idlc` 2.0 重新生成代码并重新编译。
+- **omni-cli 命令和选项调整**：
+  - 新选项：`--ip`（ServiceManager 地址）、`--port`、`--idl`、`--id`（逻辑 `instance_id`）、`--pid`、`--level`、`--filter`、`-h/--help`；
+  - 移除旧 `-h/--host`、`-p`、`--instance-id`、`--host-id`，不再保留旧选项别名；
+  - 移除冗余 `--host` 寻址参数；`host_id` 仅作为 list/info 展示与内部传输元数据；
+  - `subscribe` 的正式名称为 `sub`（`subscribe` 保留兼容别名）；`log set` 改为 `log-set`（`log set` 保留兼容别名）；
+  - 帮助信息改为中文分组、每条说明单行展示。
+- **版本号**：项目版本由 1.2.0 提升到 2.0.0；共享库 `SOVERSION` 为 2（`libomnibinder.so.2.0.0`），CMake 包配置版本为 2.0.0。
+
+### 新增能力
+
+- `omni-cli pre-code <service> <method>`：连接在线实例解析方法元数据，根据 IDL 递归生成结构体/数组/标量参数模板（数组默认一个示例元素，不可 JSON 编码的数组元素回退 `[]`），输出一行可直接复制修改执行的完整 `call` 命令；`bytes` 直接字段无法用 JSON 模式编码时明确报错。
+- 周期发布策略：IDL `publishes Topic period N;`（毫秒，省略或 0 只发一次）；应用广播立即发送并重置周期定时器，周期到期重发缓存快照且 `seq` 不变；服务注销/runtime 关闭时取消定时器并清理状态，SM 重连恢复保留既有 `epoch/seq`/缓存。
+- 订阅回调模式：`EveryFrame` 每帧回调（含同 `seq` 周期重发）；`OnChange` 仅在 `epoch` 变化或 `seq` 更新时回调；每条订阅独立维护来源状态，后加入订阅者可在下一周期帧收到当前最新值。
+- 全帧 CRC32C：覆盖控制面与数据面全部消息类型；损坏帧丢弃并继续解析后续帧，帧边界不可信时断连重连。
+- 完整中文/英文 `omni-cli` 指南与 `pre-code` 示例，协议/IDL/API 文档同步更新。
+
+### 验证
+
+- Release 全量 CTest 37/37 通过（含新增帧完整性、订阅过滤、真实 TCP 控制面/数据面 CRC 坏帧恢复、周期广播/重置与 IDL period/代码生成测试）。
+- ASan/UBSan 与 TSan 定向核心/新增测试通过，无 sanitizer 报告。
+- 使用真实 ServiceManager 与示例服务完成 `pre-code` 生成命令、修改执行、`sub` 订阅、`log-set` 及旧选项拒绝的端到端验证。
+- 在全新构建目录重新配置/编译/安装，并用安装产物验证独立 C/C++ 下游示例工程（`find_package(OmniBinder 2.0.0)`）。
+
+### 1.2.0 → 2.0.0 升级步骤
+
+1. 同时升级所有设备的 `libomnibinder`、`ServiceManager`、`omni-idlc`、`omni-cli`，不要与 1.x 混跑；
+2. 用 2.0 的 `omni-idlc` 重新生成全部 C/C++ Stub/Proxy 并重新编译；
+3. 更新调用点：发布声明/手动发布传入 `period_ms`，订阅传入 `EveryFrame` 或 `OnChange`；
+4. 评估广播语义：确认每个 topic 的 payload 是完整最新状态；事件/命令迁移到 RPC 或可靠通道；
+5. 若使用脚本封装 `omni-cli`，按新选项与命令名更新；旧 `--host` / `-p` / `--instance-id` / `--host-id` 会被拒绝。
+
+## 1.2.0 - 2026-11-02
+
+- 多实例逻辑身份 `(service_name, instance_id)`、服务状态 watch、运行时级会话心跳与超时协商。
+- 统一 `init/start/stop` 生命周期，`start()` 支持轮询间隔与 tick 回调。
+- 生成代码回归简单 owned 模型，统一 C 字符串，C API 完善动态库/示例；`omni-cli` 支持实例选择、诊断与 JSON I/O。
+- 详细能力见 `release_1.2.0` 标签及该版本文档。
+
+## 1.1.0 - 2026-07-19
+
+- 量产就绪安全性加固、线程安全/生命周期与资源清理修复。
+
+## 1.0.0 - 2026-07-06
+
+- 首个发布版本：ServiceManager、RPC、发布订阅、SHM/TCP、IDL 工具链与 C/C++ API。

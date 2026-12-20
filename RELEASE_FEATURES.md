@@ -1,5 +1,8 @@
 # OmniBinder Release Features
 
+> 当前版本：2.0.0（2026-12-20）  
+> 升级说明与破坏性变更见 [CHANGELOG.md](CHANGELOG.md)。
+
 OmniBinder 是一个面向嵌入式/分布式服务场景、多进程系统以及分布式多板系统的跨平台 IPC/RPC 框架。
 
 产品为复杂业务系统提供统一的服务通信能力，支持本机高性能通信与跨设备网络通信，适用于传感器、控制、算法、网关、HMI、工业控制等场景。
@@ -27,9 +30,9 @@ OmniBinder 提供统一的服务化通信模型，用于连接同一设备内的
 
 调用方无需区分本机与远端路径，可通过统一接口完成服务发现与远程调用。
 
-### 2. 发布 / 订阅广播
+### 2. 发布 / 订阅广播（latest-only 周期状态同步）
 
-支持 topic 模式的数据广播与订阅，适用于：
+支持 topic 模式的**最新状态快照广播**与订阅，适用于：
 
 - 状态广播
 - 实时数据推送
@@ -37,7 +40,13 @@ OmniBinder 提供统一的服务化通信模型，用于连接同一设备内的
 - 多模块状态同步
 - 监控数据分发
 
-发布者与订阅者通过统一机制建立关系，数据面走高效通信路径。
+发布者与订阅者通过统一机制建立关系，数据面走高效通信路径。2.0.0 起广播语义明确为 latest-only：
+
+- IDL 通过 `publishes Topic period <毫秒>;` 声明发布策略；省略或 `period 0` 表示只发一次；
+- 应用每次调用广播时更新最新快照缓存、递增样本 `seq` 并立即发送；若 `period > 0`，同时把周期定时器重置为从本次调用起算 `period`；
+- 周期到期重发缓存中的同一份最新快照，沿用同一 `seq`，不递增版本；
+- 每条广播携带发布者 `epoch + seq`，订阅端按发布者实例独立过滤：旧 `seq` 丢弃，同 `seq` 仅 `EveryFrame` 回调，`OnChange` 仅在 `epoch` 变化或 `seq` 更新时回调；
+- 广播 payload 应是完整、自包含的最新状态快照，不是增量补丁或必须逐条送达的事件流；逐条事件/命令应走 RPC 或可靠通道。
 
 ### 3. 服务状态 Watch
 
@@ -72,6 +81,17 @@ OmniBinder 提供统一的服务化通信模型，用于连接同一设备内的
 - C / C++ 双接口：C++ 提供 `setInstanceId` / `listServiceInstances` / `connectServiceInstance(name, instance_id)` / `setInstance(instance_id)`，C 提供 `omni_service_set_instance_id` / `omni_runtime_list_instances` / `omni_runtime_connect_service_instance` / 生成 Proxy 的 `*_proxy_set_instance_id`
 
 **运行约束**：同一服务名下 `instance_id` 必须**集群内唯一**；相同逻辑身份会被视为同一实例并互相接管（后者顶替）。每台设备仍应具有**唯一 `host_id`**——克隆镜像会共享 `/etc/machine-id`，需在各设备通过 `setHostId()` 设置唯一标识（MAC / 芯片 ID / 序列号），否则 SHM 会误判为同机；host_id 不参与业务逻辑身份。
+
+### 5. 全帧 CRC32C 完整性校验（协议 v2）
+
+2.0.0 将线协议升级为 v2，所有控制面与数据面消息帧统一增加 4 字节帧尾 CRC32C：
+
+- 覆盖范围：帧头（magic/version/type/sequence/length）+ payload，CRC 自身不参与计算；
+- 覆盖所有帧类型：注册/发现/心跳/watch/topic 关系/诊断，以及 RPC/响应/单向调用/会话心跳/广播；
+- 接收端先校验头部与长度、收齐整帧并验证 CRC，通过后才解析 payload 与业务分发；
+- CRC 失败帧直接丢弃并记录日志；流式与成帧传输均跳过坏帧继续读取后续帧；无法确认帧边界时关闭连接并由重连恢复；
+- CRC32C 仅用于发现偶然的数据错乱（位翻转、内存/共享内存/拷贝异常等），不提供身份认证、防篡改或加密；
+- 协议 v2 与 1.x **不兼容**，升级必须同时更新全部服务、ServiceManager、库与工具。
 
 ---
 
@@ -160,7 +180,7 @@ OmniBinder 采用控制面与数据面分离架构：
 
 ### omni-idlc
 
-用于将 `.bidl` 接口定义转换为可直接接入业务工程的 C / C++ 代码。
+用于将 `.bidl` 接口定义转换为可直接接入业务工程的 C / C++ 代码。2.0.0 支持 `publishes <Topic> period <毫秒>` 周期发布声明（`period` 不参与 IDL 兼容性哈希），并同步更新生成的发布声明与订阅回调模式参数。
 
 ### omni-cli
 
@@ -171,10 +191,12 @@ OmniBinder 采用控制面与数据面分离架构：
 - 服务详情查询
 - 接口信息查询
 - 远程方法调用
-- 按 PID 设置 runtime 日志级别
+- `pre-code`：根据在线实例与 IDL 自动生成可直接复制、修改参数后执行的完整 `call` 命令与 JSON 参数模板
+- 按 PID 设置 runtime 日志级别（`log-set`，兼容别名 `log set`）
 - 按 PID watch IDL 业务接口输入/输出
+- 订阅 topic 并逐条输出 JSON（`sub`，兼容别名 `subscribe`）
 
-适合作为联调、验证和部署阶段的辅助工具。
+2.0.0 的 CLI 选项统一为短而直观的长选项：`--ip` / `--port` / `--idl` / `--id` / `--pid` / `--level` / `--filter`，移除了旧 `-h/--host`、`-p`、`--instance-id`、`--host-id` 及冗余的 `--host` 实例寻址参数；`host_id` 仅作为 list/info 展示和内部传输元数据保留。中文 `--help` 按示例、命令、选项、说明分组展示。
 
 ---
 

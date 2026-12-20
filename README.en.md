@@ -60,7 +60,7 @@ OmniBinder covers both **service management** and **service-to-service data path
 
 - **Service registration and discovery** — centralized ServiceManager for service lifecycle tracking
 - **Remote method invocation (RPC)** — synchronous request/response and one-way calls
-- **Publish/subscribe broadcast** — topic-based broadcast with real-time subscribers
+- **Publish/subscribe broadcast** — latest-only periodic state snapshots: declare `publishes Topic period <ms>;` in IDL (0 = one-shot); application broadcast updates the cache, increments `seq`, sends immediately and resets the period timer; periodic resend keeps `seq` unchanged. Subscriptions support `EveryFrame` / `OnChange` and drop old/duplicate frames per publisher `epoch/seq`
 - **Service state watch** — automatic notification when a service exits unexpectedly
 - **Automatic proxy connection** — proxies connect on first use; `disconnect()` remains available for explicit teardown
 - **Auto-reconnect** — automatic reconnection on service recovery with configurable exponential backoff
@@ -70,7 +70,8 @@ OmniBinder covers both **service management** and **service-to-service data path
 - **Per-service SHM configuration** — default small SHM rings (`4KB / 4KB`) with optional per-service enlargement
 - **IDL code generation** — generate Stub/Proxy code from `.bidl` files
 - **Zero external dependencies** — platform abstraction layer shields OS differences, no third-party libraries required. Core library ~500KB (stripped), suitable for resource-constrained environments
-- **CLI tooling** — `omni-cli` for service inspection and invocation, with JSON I/O support
+- **CLI tooling** — `omni-cli` for service inspection, RPC calls, topic subscription, diagnostics, `pre-code` copyable call-command generation, and IDL-driven JSON I/O
+- **All-frame integrity** — protocol v2 appends a CRC32C trailer to every control/data-plane frame; corrupted frames are discarded before dispatch
 
 ### Multi-instance services
 
@@ -576,6 +577,7 @@ Related tests include:
 | [Examples Guide (EN)](docs/examples.en.md) | English version of the examples guide |
 | [Downstream Example](examples/artifact_examples/README.en.md) | Building downstream projects with installed OmniBinder artifacts |
 | [Release Features](RELEASE_FEATURES.md) | Core capabilities, deliverables, and applicable scenarios of the current release |
+| [Changelog](CHANGELOG.md) | Release history, 2.0.0 breaking changes, upgrade steps |
 | [Performance Report (default low-latency)](docs/performance-report.md) | RPC/topic latency with `start(0, nullptr)` |
 | [Performance Report (blocking)](docs/performance-report-blocking.md) | RPC/topic latency with the default blocking `start()` |
 
