@@ -60,6 +60,8 @@ Token Lexer::readIdentifierOrKeyword() {
     if (val == "publishes") return Token(TOK_PUBLISHES, val, l, c);
     if (val == "period")    return Token(TOK_PERIOD, val, l, c);
     if (val == "array")     return Token(TOK_ARRAY, val, l, c);
+    if (val == "enum")      return Token(TOK_ENUM, val, l, c);
+    if (val == "union")     return Token(TOK_UNION, val, l, c);
     if (val == "bool")      return Token(TOK_BOOL, val, l, c);
     if (val == "int8")      return Token(TOK_INT8, val, l, c);
     if (val == "uint8")     return Token(TOK_UINT8, val, l, c);
@@ -129,6 +131,9 @@ Token Lexer::nextToken() {
     case ';': return Token(TOK_SEMICOLON, ";", l, c);
     case ',': return Token(TOK_COMMA, ",", l, c);
     case '.': return Token(TOK_DOT, ".", l, c);
+    case '-': return Token(TOK_MINUS, "-", l, c);
+    case ':': return Token(TOK_COLON, ":", l, c);
+    case '=': return Token(TOK_EQUAL, "=", l, c);
     default:
         has_error_ = true;
         char buf[64];
@@ -148,6 +153,7 @@ const char* tokenTypeToString(TokenType type) {
     case TOK_SERVICE: return "service"; case TOK_TOPIC: return "topic";
     case TOK_PUBLISHES: return "publishes"; case TOK_PERIOD: return "period";
     case TOK_ARRAY: return "array";
+    case TOK_ENUM: return "enum"; case TOK_UNION: return "union";
     case TOK_BOOL: return "bool"; case TOK_INT8: return "int8";
     case TOK_UINT8: return "uint8"; case TOK_INT16: return "int16";
     case TOK_UINT16: return "uint16"; case TOK_INT32: return "int32";
@@ -161,6 +167,8 @@ const char* tokenTypeToString(TokenType type) {
     case TOK_RPAREN: return ")"; case TOK_LANGLE: return "<";
     case TOK_RANGLE: return ">"; case TOK_COMMA: return ",";
     case TOK_DOT: return ".";
+    case TOK_MINUS: return "-";
+    case TOK_COLON: return ":"; case TOK_EQUAL: return "=";
     default: return "?";
     }
 }

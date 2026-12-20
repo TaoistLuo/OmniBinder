@@ -120,10 +120,13 @@ private:
     bool parsePackage(AstFile& ast);
     bool parseImport(AstFile& ast);
     bool parseStruct(AstFile& ast);
+    bool parseEnum(AstFile& ast);
+    bool parseUnion(AstFile& ast);
     bool parseTopic(AstFile& ast);
     bool parseService(AstFile& ast);
     bool parseField(FieldDef& field);
     bool parseMethod(MethodDef& method);
+    bool parseEnumLiteral(int64_t& value);
     bool parseType(TypeRef& type, size_t nesting = 0);
     
     /* @brief 将文件中的所有类型注册到全局类型表

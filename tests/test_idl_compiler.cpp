@@ -2304,3 +2304,436 @@ TEST(IdlCompilerTest, CodegenPublishPeriodAndSubscribeMode) {
     EXPECT_NE(c_source.find("u, 250u);"), std::string::npos);
     EXPECT_NE(c_source.find("_TOPIC_IDL_HASH, mode,"), std::string::npos);
 }
+
+// ============================================================
+// enum / tagged union
+// ============================================================
+
+TEST(IdlCompilerTest, ParserEnumAndUnionSyntax) {
+    const std::string source =
+        "package demo;\n"
+        "enum Mode : uint8 {\n"
+        "    OFFLINE = 0,\n"
+        "    ONLINE,\n"
+        "    FAULT = 5,\n"
+        "};\n"
+        "enum Signed : int16 { NEG = -2, NEXT, ZERO = 0 }\n"
+        "enum DefaultBase { FIRST = 0, SECOND }\n"
+        "enum PayloadTag : uint8 {\n"
+        "    PAYLOAD_UNSET = 0,\n"
+        "    PAYLOAD_CODE = 1,\n"
+        "    PAYLOAD_TEXT = 2,\n"
+        "}\n"
+        "union Payload : PayloadTag {\n"
+        "    int32 code = PAYLOAD_CODE;\n"
+        "    string text = PAYLOAD_TEXT;\n"
+        "}\n";
+    AstFile ast;
+    ParseContext ctx;
+    std::string error;
+    ASSERT_TRUE(parseAndValidate(source, ast, ctx, error)) << error;
+    ASSERT_EQ(ast.enums.size(), 4u);
+    ASSERT_EQ(ast.enums[0].name, "Mode");
+    ASSERT_EQ(ast.enums[0].underlying, TYPE_UINT8);
+    ASSERT_EQ(ast.enums[0].values.size(), 3u);
+    EXPECT_EQ(ast.enums[0].values[0].value, 0);
+    EXPECT_EQ(ast.enums[0].values[1].value, 1);
+    EXPECT_EQ(ast.enums[0].values[2].value, 5);
+    EXPECT_EQ(ast.enums[1].underlying, TYPE_INT16);
+    EXPECT_EQ(ast.enums[1].values[0].value, -2);
+    EXPECT_EQ(ast.enums[1].values[1].value, -1);
+    EXPECT_EQ(ast.enums[1].values[2].value, 0);
+    EXPECT_EQ(ast.enums[2].underlying, TYPE_INT32);
+    ASSERT_EQ(ast.unions.size(), 1u);
+    EXPECT_EQ(ast.unions[0].tag_enum.custom_name, "PayloadTag");
+    ASSERT_EQ(ast.unions[0].branches.size(), 2u);
+    EXPECT_EQ(ast.unions[0].branches[0].tag_value, 1);
+    EXPECT_EQ(ast.unions[0].branches[1].tag_value, 2);
+}
+
+TEST(IdlCompilerTest, SemanticRejectsInvalidEnumAndUnionDeclarations) {
+    struct Case { const char* source; const char* needle; };
+    const Case cases[] = {
+        { "package demo; enum E { }", "at least one value" },
+        { "package demo; enum E : int64 { A = 0 }", "Expected enum underlying type" },
+        { "package demo; enum E { A = 1, A = 2 }", "duplicate value name" },
+        { "package demo; enum E { A = 1, B = 1 }", "duplicate value" },
+        { "package demo; enum E : uint8 { A = -1 }", "out of range" },
+        { "package demo; enum E : uint8 { A = 255, B }", "out of range" },
+        { "package demo; enum E { true = 0 }", "non-keyword identifier" },
+        { "package demo; union U : Missing { int32 a = A; }", "unknown enum" },
+        { "package demo; struct E { int32 x; } union U : E { int32 a = A; }", "is not an enum" },
+        { "package demo; enum T { A = 1 } union U : T { int32 a = A; }", "no value 0 member" },
+        { "package demo; enum T { U = 0, A = 1 } union U : T { int32 a = 1; }", "enum member identifier" },
+        { "package demo; enum T { U = 0, A = 1 } union U : T { int32 a = B; }", "is not a member" },
+        { "package demo; enum T { U = 0, A = 1 } union U : T { int32 a = U; }", "reserved for Unset" },
+        { "package demo; enum T { U = 0, A = 1 } union U : T { int32 a = A; int32 b = A; }", "duplicate branch tag value" },
+        { "package demo; enum T { U = 0, A = 1, B = 2 } union U : T { int32 a = A; int32 a = B; }", "duplicate branch name" },
+        { "package demo; enum T { U = 0, A = 1 } union U : T { void a = A; }", "cannot use void" },
+        { "package demo; enum T { U = 0, A = 1 } service S { int32 f(); } union U : T { S a = A; }", "non-struct type" },
+        { "package demo; enum T { U = 0, A = 1 } union U : T { int32 tag_ = A; }", "reserved or invalid" },
+        { "package demo; enum T { U = 0, A = 1 } union U : T { int32 storage_ = A; }", "reserved or invalid" },
+        { "package demo; enum T { U = 0, A = 1 } union U : T { int32 destroy_at = A; }", "reserved or invalid" },
+        { "package demo; enum T { U = 0, A = 1 } union U : T { }", "at least one branch" },
+        { "package demo; struct A { U u; } enum T { U = 0, A = 1 } union U : T { A a = A; }", "cycle" },
+        { "package demo; enum T { U = 0, A = 1 } union U : T { U a = A; }", "cycle" }
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        AstFile ast;
+        ParseContext ctx;
+        std::string error;
+        EXPECT_FALSE(parseAndValidate(cases[i].source, ast, ctx, error)) << cases[i].source;
+        EXPECT_NE(error.find(cases[i].needle), std::string::npos)
+            << "case " << i << ": " << error;
+    }
+}
+
+TEST(IdlCompilerTest, SemanticAllowsArrayOfUnionAndNestedUnionButRejectsArrayCycleOnlyWhenByValue) {
+    const std::string source =
+        "package demo;\n"
+        "enum T : uint8 { UNSET = 0, ONE = 1, TWO = 2 }\n"
+        "union Leaf : T { int32 value = ONE; }\n"
+        "union Holder : T { array<Leaf> leaves = ONE; array<array<Leaf>> matrix = TWO; }\n"
+        "struct Box { Leaf leaf; Holder holder; array<Holder> holders; array<Leaf> leaves; }\n"
+        "topic Event { Box box; Holder holder; }\n"
+        "service Api { Holder exchange(Holder input); Leaf leaf(); array<Holder> holders(); }\n";
+    AstFile ast;
+    ParseContext ctx;
+    std::string error;
+    ASSERT_TRUE(parseAndValidate(source, ast, ctx, error)) << error;
+    ASSERT_EQ(ast.unions.size(), 2u);
+    ASSERT_EQ(ast.structs.size(), 1u);
+    EXPECT_EQ(ast.structs[0].fields[0].type.custom_kind, CUSTOM_UNION);
+    EXPECT_EQ(ast.structs[0].fields[2].type.element_type->custom_kind, CUSTOM_UNION);
+    EXPECT_EQ(ast.services[0].methods[0].return_type.custom_kind, CUSTOM_UNION);
+    EXPECT_EQ(ast.services[0].methods[2].return_type.element_type->custom_kind, CUSTOM_UNION);
+}
+
+TEST(IdlCompilerTest, SemanticEnumUnionMultiFileImportClosureAndVisibility) {
+    const std::string dir = "/tmp/omni-idlc_test_enum_union_files";
+    removeTree(dir);
+    ensureDir(dir);
+    writeTextFile(dir + "/a_tag.bidl",
+        "package demo;\n"
+        "enum ATag : uint8 { A_ZERO = 0, A_ONE = 1 }\n");
+    writeTextFile(dir + "/b_type.bidl",
+        "package demo;\n"
+        "import \"a_tag.bidl\";\n"
+        "union BData : ATag { int32 value = A_ONE; }\n");
+    writeTextFile(dir + "/common.bidl",
+        "package common;\n"
+        "enum RemoteTag : uint8 { REMOTE_ZERO = 0, REMOTE_DATA = 1 }\n"
+        "struct Data { int32 x; }\n");
+    writeTextFile(dir + "/holder.bidl",
+        "package demo;\n"
+        "import \"a_tag.bidl\";\n"
+        "import \"b_type.bidl\";\n"
+        "import \"common.bidl\";\n"
+        "union RemoteU : common.RemoteTag { common.Data data = REMOTE_DATA; }\n"
+        "struct Holder { ATag tag; BData data; RemoteU remote; array<BData> list; }\n");
+    writeTextFile(dir + "/good.bidl",
+        "package demo;\n"
+        "import \"a_tag.bidl\";\n"
+        "import \"b_type.bidl\";\n"
+        "union Good : ATag { BData data = A_ONE; }\n");
+    writeTextFile(dir + "/entry_good.bidl",
+        "package demo;\n"
+        "import \"holder.bidl\";\n"
+        "import \"good.bidl\";\n");
+
+    {
+        ParseContext ctx;
+        AstFile ast;
+        ASSERT_TRUE(parseSourceFile(dir + "/entry_good.bidl", ctx, ast));
+        std::string error;
+        ASSERT_TRUE(validateSemantics(ast, ctx, error)) << error;
+        ASSERT_EQ(ctx.loaded_packages["demo"].enums.size(), 1u);
+        ASSERT_EQ(ctx.loaded_packages["demo"].unions.size(), 3u);
+    }
+
+    // 绑定 enum 来自未 import 的同包文件：文件级可见性必须拒绝
+    writeTextFile(dir + "/leak_tag.bidl",
+        "package demo;\n"
+        "union LeakTag : ATag { int32 value = A_ONE; }\n");
+    writeTextFile(dir + "/entry_leak_tag.bidl",
+        "package demo;\n"
+        "import \"a_tag.bidl\";\n"
+        "import \"leak_tag.bidl\";\n");
+    {
+        ParseContext ctx;
+        AstFile ast;
+        ASSERT_TRUE(parseSourceFile(dir + "/entry_leak_tag.bidl", ctx, ast));
+        std::string error;
+        ASSERT_FALSE(validateSemantics(ast, ctx, error));
+        EXPECT_NE(error.find("without importing it"), std::string::npos) << error;
+        EXPECT_NE(error.find("bound enum"), std::string::npos) << error;
+    }
+
+    // 分支类型来自未 import 的同包文件：文件级可见性必须拒绝
+    writeTextFile(dir + "/leak_branch.bidl",
+        "package demo;\n"
+        "import \"a_tag.bidl\";\n"
+        "union LeakBranch : ATag { BData data = A_ONE; }\n");
+    writeTextFile(dir + "/entry_leak_branch.bidl",
+        "package demo;\n"
+        "import \"a_tag.bidl\";\n"
+        "import \"b_type.bidl\";\n"
+        "import \"leak_branch.bidl\";\n");
+    {
+        ParseContext ctx;
+        AstFile ast;
+        ASSERT_TRUE(parseSourceFile(dir + "/entry_leak_branch.bidl", ctx, ast));
+        std::string error;
+        ASSERT_FALSE(validateSemantics(ast, ctx, error));
+        EXPECT_NE(error.find("without importing it"), std::string::npos) << error;
+        EXPECT_NE(error.find("branch 'data'"), std::string::npos) << error;
+    }
+    removeTree(dir);
+}
+
+TEST(IdlCompilerTest, EnumUnionTypeHashSemantics) {
+    const std::string enum_v1 =
+        "package demo; enum E : uint8 { ZERO = 0, ONE = 1 } "
+        "enum T : uint8 { U = 0, A = 1, B = 2 } "
+        "union U : T { int32 code = A; string text = B; } "
+        "topic Event { E e; U u; }";
+    const std::string enum_added =
+        "package demo; enum E : uint8 { ZERO = 0, ONE = 1, EXTRA = 7 } "
+        "enum T : uint8 { U = 0, A = 1, B = 2 } "
+        "union U : T { int32 code = A; string text = B; } "
+        "topic Event { E e; U u; }";
+    const std::string enum_underlying_changed =
+        "package demo; enum E : uint16 { ZERO = 0, ONE = 1 } "
+        "enum T : uint8 { U = 0, A = 1, B = 2 } "
+        "union U : T { int32 code = A; string text = B; } "
+        "topic Event { E e; U u; }";
+    const std::string union_tag_changed =
+        "package demo; enum E : uint8 { ZERO = 0, ONE = 1 } "
+        "enum T : uint8 { U = 0, A = 1, B = 3 } "
+        "union U : T { int32 code = A; string text = B; } "
+        "topic Event { E e; U u; }";
+    const std::string union_branch_name_changed =
+        "package demo; enum E : uint8 { ZERO = 0, ONE = 1 } "
+        "enum T : uint8 { U = 0, A = 1, B = 2 } "
+        "union U : T { int32 code = A; string renamed = B; } "
+        "topic Event { E e; U u; }";
+    const std::string union_bound_enum_changed =
+        "package demo; enum E : uint8 { ZERO = 0, ONE = 1 } "
+        "enum T : uint16 { U = 0, A = 1, B = 2 } "
+        "union U : T { int32 code = A; string text = B; } "
+        "topic Event { E e; U u; }";
+
+    auto hashOf = [](const std::string& src, uint32_t& enum_hash, uint32_t& topic_hash,
+                     std::string& error) -> bool {
+        AstFile ast;
+        ParseContext ctx;
+        if (!parseAndValidate(src, ast, ctx, error)) return false;
+        std::set<std::string> visited;
+        enum_hash = hashTypeRef(ast.topics[0].fields[0].type, ast, ctx, visited);
+        topic_hash = computeTopicHash(ast.topics[0], ast, ctx);
+        return true;
+    };
+    uint32_t e1 = 0, t1 = 0, e2 = 0, t2 = 0;
+    std::string err;
+    ASSERT_TRUE(hashOf(enum_v1, e1, t1, err)) << err;
+    ASSERT_TRUE(hashOf(enum_added, e2, t2, err)) << err;
+    EXPECT_EQ(e1, e2);
+    EXPECT_EQ(t1, t2);
+    ASSERT_TRUE(hashOf(enum_underlying_changed, e2, t2, err)) << err;
+    EXPECT_NE(e1, e2);
+    EXPECT_NE(t1, t2);
+    ASSERT_TRUE(hashOf(union_tag_changed, e2, t2, err)) << err;
+    EXPECT_NE(t1, t2);
+    ASSERT_TRUE(hashOf(union_branch_name_changed, e2, t2, err)) << err;
+    EXPECT_NE(t1, t2);
+    ASSERT_TRUE(hashOf(union_bound_enum_changed, e2, t2, err)) << err;
+    EXPECT_NE(t1, t2);
+}
+
+TEST(IdlCompilerTest, CodegenCppAndCEnumUnionPatterns) {
+    const std::string source =
+        "package demo;\n"
+        "enum Mode : uint8 { OFFLINE = 0, ONLINE, FAULT = 5 }\n"
+        "enum PayloadTag : uint8 {\n"
+        "    PAYLOAD_UNSET = 0, PAYLOAD_CODE = 1, PAYLOAD_TEXT = 2,\n"
+        "    PAYLOAD_BLOB = 3, PAYLOAD_MODES = 4, PAYLOAD_DATA = 5,\n"
+        "    PAYLOAD_PAYLOAD = 6\n"
+        "}\n"
+        "struct SensorData { int32 sensor_id; Mode mode; }\n"
+        "union Payload : PayloadTag {\n"
+        "    int32 code = PAYLOAD_CODE;\n"
+        "    string text = PAYLOAD_TEXT;\n"
+        "    bytes blob = PAYLOAD_BLOB;\n"
+        "    array<Mode> modes = PAYLOAD_MODES;\n"
+        "    SensorData data = PAYLOAD_DATA;\n"
+        "}\n"
+        "union Outer : PayloadTag { Payload payload = PAYLOAD_PAYLOAD; }\n"
+        "struct Envelope { Payload payload; Mode mode; array<Payload> payloads; }\n"
+        "topic Status { Payload payload; Mode mode; }\n"
+        "service Echo {\n"
+        "    Payload echo(Payload value);\n"
+        "    Mode getMode(Mode value);\n"
+        "    array<Payload> list(array<Payload> values);\n"
+        "}\n";
+    AstFile ast;
+    ParseContext ctx;
+    std::string error;
+    ASSERT_TRUE(parseAndValidate(source, ast, ctx, error)) << error;
+
+    const std::string dir = "/tmp/omni-idlc_test_codegen_enum_union";
+    removeTree(dir);
+    ensureDir(dir);
+    CppCodeGen cpp_gen;
+    CCodeGen c_gen;
+    ASSERT_TRUE(cpp_gen.generate(ast, dir, "eu", ctx));
+    ASSERT_TRUE(c_gen.generate(ast, dir, "eu", ctx));
+
+    const std::string cpp_h = readFile(dir + "/eu.h");
+    const std::string cpp_c = readFile(dir + "/eu.cpp");
+    const std::string c_h = readFile(dir + "/eu_c.h");
+    const std::string c_c = readFile(dir + "/eu.c");
+
+    EXPECT_NE(cpp_h.find("enum class Mode : std::uint8_t {"), std::string::npos);
+    EXPECT_NE(cpp_h.find("OFFLINE = 0"), std::string::npos);
+    EXPECT_NE(cpp_h.find("ONLINE = 1"), std::string::npos);
+    EXPECT_NE(cpp_h.find("FAULT = 5"), std::string::npos);
+    EXPECT_NE(cpp_h.find("class Payload {"), std::string::npos);
+    EXPECT_NE(cpp_h.find("using Tag = PayloadTag;"), std::string::npos);
+    EXPECT_NE(cpp_h.find("std::aligned_storage<"), std::string::npos);
+    EXPECT_NE(cpp_h.find("Payload(const Payload& other);"), std::string::npos);
+    EXPECT_NE(cpp_h.find("Payload(Payload&& other) noexcept;"), std::string::npos);
+    EXPECT_NE(cpp_h.find("Payload& operator=(const Payload& other);"), std::string::npos);
+    EXPECT_NE(cpp_h.find("void set_text(const std::string& value);"), std::string::npos);
+    EXPECT_NE(cpp_h.find("bool is_code() const noexcept"), std::string::npos);
+    EXPECT_NE(cpp_h.find("bool serialize(omnibinder::Buffer& buf) const;"), std::string::npos);
+    EXPECT_NE(cpp_h.find("bool deserialize(omnibinder::Buffer& buf);"), std::string::npos);
+    EXPECT_LT(cpp_h.find("class Payload {"), cpp_h.find("struct Envelope {"));
+
+    EXPECT_NE(cpp_c.find("Payload::Payload(const Payload& other)"), std::string::npos);
+    EXPECT_NE(cpp_c.find("Payload::Payload(Payload&& other) noexcept"), std::string::npos);
+    EXPECT_NE(cpp_c.find("destroy_at<std::string>(&storage_)"), std::string::npos);
+    EXPECT_NE(cpp_c.find("std::string tmp(value);"), std::string::npos);
+    EXPECT_NE(cpp_c.find("new (&storage_) std::string(std::move(tmp));"), std::string::npos);
+    EXPECT_NE(cpp_c.find("const size_t start = buf.writePosition();"), std::string::npos);
+    EXPECT_NE(cpp_c.find("buf.setWritePosition(start); return false;"), std::string::npos);
+    EXPECT_NE(cpp_c.find("if (!buf.writeUint8(static_cast<std::uint8_t>(mode)))"), std::string::npos);
+    EXPECT_NE(cpp_c.find("buf.tryReadUint8(enum_value_0)"), std::string::npos);
+    EXPECT_NE(cpp_c.find("static_cast<std::uint8_t>(tag_)"), std::string::npos);
+    EXPECT_NE(cpp_c.find("if (!buf.writeUint8(tag_value)) { buf.setWritePosition(start); return false; }"), std::string::npos);
+    EXPECT_NE(cpp_c.find("if (!buf.tryReadUint8(tag_value)) return false;"), std::string::npos);
+    EXPECT_NE(cpp_c.find("default: return false;"), std::string::npos);
+    EXPECT_NE(cpp_c.find("enum_value_0"), std::string::npos);
+
+    EXPECT_NE(c_h.find("typedef uint8_t demo_Mode;"), std::string::npos);
+    EXPECT_NE(c_h.find("DEMO_MODE_OFFLINE = 0,"), std::string::npos);
+    EXPECT_NE(c_h.find("DEMO_PAYLOADTAG_PAYLOAD_BLOB = 3"), std::string::npos);
+    EXPECT_NE(c_h.find("typedef struct demo_Payload {"), std::string::npos);
+    EXPECT_NE(c_h.find("demo_PayloadTag tag;"), std::string::npos);
+    EXPECT_NE(c_h.find("struct { uint8_t* data; uint32_t len; } blob;"), std::string::npos);
+    EXPECT_NE(c_h.find("demo_demo_Mode_array modes;"), std::string::npos);
+    EXPECT_NE(c_h.find("struct demo_SensorData data;"), std::string::npos);
+    EXPECT_NE(c_h.find("void demo_Payload_set_text(demo_Payload* self, const char* value);"),
+              std::string::npos);
+    EXPECT_NE(c_h.find("int demo_Payload_serialize(const demo_Payload* self, omni_buffer_t* buf);"),
+              std::string::npos);
+    EXPECT_NE(c_h.find("const char* demo_Payload_tag_name(const demo_Payload* self);"),
+              std::string::npos);
+    EXPECT_LT(c_h.find("typedef struct demo_Payload {"), c_h.find("typedef struct demo_Outer {"));
+    EXPECT_NE(c_c.find("omni_strdup(value)"), std::string::npos);
+    EXPECT_NE(c_c.find("omni_buffer_mark_error(buf, OMNI_ERR_SERIALIZE)"), std::string::npos);
+    EXPECT_NE(c_c.find("demo_Payload_set_text"), std::string::npos);
+    EXPECT_NE(c_c.find("case DEMO_PAYLOADTAG_PAYLOAD_DATA:"), std::string::npos);
+}
+
+TEST(IdlCompilerTest, CodegenOrdersArrayOnlyUnionAndStructDependencies) {
+    const std::string source =
+        "package demo;\n"
+        "enum T : uint8 { UNSET = 0, ONE = 1 }\n"
+        "union Payload : T { int32 value = ONE; }\n"
+        "struct ViaArray { array<Payload> payloads; }\n"
+        "struct ViaNestedArray { array<array<Payload>> payloads; }\n"
+        "struct ViaStructArray { array<ViaArray> items; }\n";
+    AstFile ast;
+    ParseContext ctx;
+    std::string error;
+    ASSERT_TRUE(parseAndValidate(source, ast, ctx, error)) << error;
+
+    const std::string dir = "/tmp/omni-idlc_test_codegen_array_only_order";
+    removeTree(dir);
+    ensureDir(dir);
+    CppCodeGen cpp_gen;
+    CCodeGen c_gen;
+    ASSERT_TRUE(cpp_gen.generate(ast, dir, "array_only", ctx));
+    ASSERT_TRUE(c_gen.generate(ast, dir, "array_only", ctx));
+    const std::string cpp_h = readFile(dir + "/array_only.h");
+    const std::string c_h = readFile(dir + "/array_only_c.h");
+
+    // C++ 的 std::vector<Payload> 允许不完整元素类型：值类型前置声明必须
+    // 先于只经数组引用 union 的 struct。
+    ASSERT_NE(cpp_h.find("class Payload {"), std::string::npos);
+    ASSERT_NE(cpp_h.find("struct ViaArray {"), std::string::npos);
+    ASSERT_NE(cpp_h.find("class Payload;"), std::string::npos);
+    ASSERT_NE(cpp_h.find("struct ViaArray;"), std::string::npos);
+    ASSERT_NE(cpp_h.find("struct ViaNestedArray;"), std::string::npos);
+    ASSERT_NE(cpp_h.find("struct ViaStructArray;"), std::string::npos);
+    EXPECT_LT(cpp_h.find("class Payload;"), cpp_h.find("struct ViaArray {"));
+    EXPECT_LT(cpp_h.find("class Payload;"), cpp_h.find("class Payload {"));
+    EXPECT_LT(cpp_h.find("struct ViaArray;"), cpp_h.find("struct ViaArray {"));
+    // C 的数组结构体是包含指针的独立类型，前置声明后无需完整元素定义。
+    ASSERT_NE(c_h.find("typedef struct demo_Payload {"), std::string::npos);
+    ASSERT_NE(c_h.find("typedef struct demo_ViaArray {"), std::string::npos);
+    ASSERT_NE(c_h.find("struct demo_Payload;"), std::string::npos);
+    ASSERT_NE(c_h.find("struct demo_ViaArray;"), std::string::npos);
+    ASSERT_NE(c_h.find("struct demo_ViaNestedArray;"), std::string::npos);
+    ASSERT_NE(c_h.find("struct demo_ViaStructArray;"), std::string::npos);
+}
+
+TEST(IdlCompilerTest, CodegenCEnumAllUnderlyingBoundariesArePedanticClean) {
+    const std::string source =
+        "package demo;\n"
+        "enum I8 : int8 { I8_MIN = -128, I8_ZERO = 0, I8_MAX = 127 }\n"
+        "enum U8 : uint8 { U8_ZERO = 0, U8_MAX = 255 }\n"
+        "enum I16 : int16 { I16_MIN = -32768, I16_ZERO = 0, I16_MAX = 32767 }\n"
+        "enum U16 : uint16 { U16_ZERO = 0, U16_MAX = 65535 }\n"
+        "enum I32 : int32 { I32_MIN = -2147483648, I32_ZERO = 0, I32_MAX = 2147483647 }\n"
+        "enum U32 : uint32 { U32_ZERO = 0, U32_HALF = 2147483647, "
+        "U32_OVER = 2147483648, U32_MAX = 4294967295 }\n"
+        "union Boundary : U32 { uint32 value = U32_MAX; }\n"
+        "struct Holder { U32 tag; Boundary boundary; }\n";
+    AstFile ast;
+    ParseContext ctx;
+    std::string error;
+    ASSERT_TRUE(parseAndValidate(source, ast, ctx, error)) << error;
+    ASSERT_FALSE(ast.enums.empty());
+    EXPECT_EQ(ast.enums[4].values[0].value, -2147483648LL);
+    EXPECT_EQ(ast.enums[5].values[3].value, 4294967295LL);
+
+    const std::string dir = "/tmp/omni-idlc_test_codegen_enum_boundaries";
+    removeTree(dir);
+    ensureDir(dir);
+    CppCodeGen cpp_gen;
+    CCodeGen c_gen;
+    ASSERT_TRUE(cpp_gen.generate(ast, dir, "bounds", ctx));
+    ASSERT_TRUE(c_gen.generate(ast, dir, "bounds", ctx));
+
+    const std::string c_h = readFile(dir + "/bounds_c.h");
+    EXPECT_NE(c_h.find("enum {\n    DEMO_I8_I8_MIN = -128"), std::string::npos);
+    EXPECT_NE(c_h.find("DEMO_I32_I32_MIN = -2147483648"), std::string::npos);
+    EXPECT_NE(c_h.find("DEMO_U32_U32_ZERO = 0"), std::string::npos);
+    EXPECT_NE(c_h.find("DEMO_U32_U32_HALF = 2147483647"), std::string::npos);
+    EXPECT_NE(c_h.find("#define DEMO_U32_U32_OVER ((uint32_t)2147483648u)"),
+              std::string::npos);
+    EXPECT_NE(c_h.find("#define DEMO_U32_U32_MAX ((uint32_t)4294967295u)"),
+              std::string::npos);
+    EXPECT_EQ(c_h.find("    DEMO_U32_U32_MAX ="), std::string::npos);
+    const std::string cpp_h = readFile(dir + "/bounds.h");
+    EXPECT_NE(cpp_h.find("enum class U32 : std::uint32_t {"), std::string::npos);
+    EXPECT_NE(cpp_h.find("U32_MAX = 4294967295"), std::string::npos);
+
+#if defined(OMNI_SOURCE_DIR) && defined(OMNI_TEST_CC)
+    const std::string cmd = std::string("cd ") + dir + " && " + OMNI_TEST_CC +
+        " -std=c99 -Wall -Wextra -pedantic -Werror -I \"" + OMNI_SOURCE_DIR +
+        "/include\" -c bounds.c -o bounds.o";
+    ASSERT_EQ(system(cmd.c_str()), 0) << cmd;
+#endif
+}

@@ -1,6 +1,7 @@
 #include "parser.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -152,6 +153,16 @@ void Parser::registerTypes(const AstFile& ast) {
         const std::string name = pkg + "." + ast.structs[i].name;
         ctx_->type_registry[name] = pkg;
     }
+
+    for (size_t i = 0; i < ast.enums.size(); ++i) {
+        const std::string name = pkg + "." + ast.enums[i].name;
+        ctx_->type_registry[name] = pkg;
+    }
+
+    for (size_t i = 0; i < ast.unions.size(); ++i) {
+        const std::string name = pkg + "." + ast.unions[i].name;
+        ctx_->type_registry[name] = pkg;
+    }
     
     for (size_t i = 0; i < ast.topics.size(); ++i) {
         const std::string name = pkg + "." + ast.topics[i].name;
@@ -190,6 +201,8 @@ bool Parser::parse(AstFile& ast) {
         case TOK_PACKAGE:  parsePackage(ast); break;
         case TOK_IMPORT:   parseImport(ast); break;
         case TOK_STRUCT:   saw_declaration_ = true; parseStruct(ast); break;
+        case TOK_ENUM:     saw_declaration_ = true; parseEnum(ast); break;
+        case TOK_UNION:    saw_declaration_ = true; parseUnion(ast); break;
         case TOK_TOPIC:    saw_declaration_ = true; parseTopic(ast); break;
         case TOK_SERVICE:  saw_declaration_ = true; parseService(ast); break;
         default:
@@ -228,6 +241,8 @@ bool Parser::parse(AstFile& ast) {
                 merged.package_before_imports_and_declarations = true;
             }
             merged.structs.insert(merged.structs.end(), ast.structs.begin(), ast.structs.end());
+            merged.enums.insert(merged.enums.end(), ast.enums.begin(), ast.enums.end());
+            merged.unions.insert(merged.unions.end(), ast.unions.begin(), ast.unions.end());
             merged.topics.insert(merged.topics.end(), ast.topics.begin(), ast.topics.end());
             merged.services.insert(merged.services.end(), ast.services.begin(), ast.services.end());
             for (size_t i = 0; i < ast.imports.size(); ++i) {
@@ -369,8 +384,149 @@ bool Parser::parseStruct(AstFile& ast) {
             s.fields.push_back(field);
         }
     }
-    expect(TOK_RBRACE);
+    if (!has_error_) expect(TOK_RBRACE);
     ast.structs.push_back(s);
+    return !has_error_;
+}
+
+bool Parser::parseEnumLiteral(int64_t& value) {
+    bool negative = false;
+    if (current_.type == TOK_MINUS) {
+        negative = true;
+        current_ = lexer_.nextToken();
+    }
+    if (current_.type != TOK_NUMBER) {
+        errorAtCurrent("Expected integer enum literal");
+        return false;
+    }
+    const std::string text = (negative ? "-" : "") + current_.value;
+    char* end = NULL;
+    errno = 0;
+    long long parsed = strtoll(text.c_str(), &end, 10);
+    if (errno != 0 || end == text.c_str() || *end != '\0') {
+        errorAtCurrent("Enum literal out of signed 64-bit range");
+        return false;
+    }
+    value = static_cast<int64_t>(parsed);
+    current_ = lexer_.nextToken();
+    return true;
+}
+
+bool Parser::parseEnum(AstFile& ast) {
+    expect(TOK_ENUM);
+    Token name = expect(TOK_IDENTIFIER);
+    EnumDef def;
+    def.name = name.value;
+
+    if (current_.type == TOK_COLON) {
+        current_ = lexer_.nextToken();
+        switch (current_.type) {
+        case TOK_INT8:   def.underlying = TYPE_INT8; break;
+        case TOK_UINT8:  def.underlying = TYPE_UINT8; break;
+        case TOK_INT16:  def.underlying = TYPE_INT16; break;
+        case TOK_UINT16: def.underlying = TYPE_UINT16; break;
+        case TOK_INT32:  def.underlying = TYPE_INT32; break;
+        case TOK_UINT32: def.underlying = TYPE_UINT32; break;
+        default:
+            errorAtCurrent("Expected enum underlying type "
+                           "(int8, uint8, int16, uint16, int32 or uint32)");
+            return false;
+        }
+        current_ = lexer_.nextToken();
+    }
+
+    expect(TOK_LBRACE);
+    bool have_previous = false;
+    int64_t previous = 0;
+    while (!has_error_ && current_.type != TOK_RBRACE && current_.type != TOK_EOF) {
+        if (current_.type != TOK_IDENTIFIER) {
+            errorAtCurrent("Expected enum value name");
+            break;
+        }
+        EnumValueDef value;
+        value.name = current_.value;
+        current_ = lexer_.nextToken();
+        if (current_.type == TOK_EQUAL) {
+            current_ = lexer_.nextToken();
+            if (!parseEnumLiteral(value.value)) break;
+        } else if (!have_previous) {
+            value.value = 0;
+        } else {
+            if (previous == 9223372036854775807LL) {
+                errorAtCurrent("Enum auto-increment overflows signed 64-bit range");
+                break;
+            }
+            value.value = previous + 1;
+        }
+        previous = value.value;
+        have_previous = true;
+        def.values.push_back(value);
+
+        if (current_.type == TOK_COMMA) {
+            current_ = lexer_.nextToken();
+            if (current_.type == TOK_RBRACE) break;
+            continue;
+        }
+        break;
+    }
+    if (!has_error_) expect(TOK_RBRACE);
+    if (!has_error_ && current_.type == TOK_SEMICOLON) {
+        current_ = lexer_.nextToken();
+    }
+    ast.enums.push_back(def);
+    return !has_error_;
+}
+
+bool Parser::parseUnion(AstFile& ast) {
+    expect(TOK_UNION);
+    Token name = expect(TOK_IDENTIFIER);
+    UnionDef def;
+    def.name = name.value;
+
+    expect(TOK_COLON);
+    if (current_.type != TOK_IDENTIFIER) {
+        errorAtCurrent("Expected enum type name after union ':'");
+        return false;
+    }
+    def.tag_enum.primitive = TYPE_CUSTOM;
+    std::string first_name = current_.value;
+    current_ = lexer_.nextToken();
+    if (current_.type == TOK_DOT) {
+        current_ = lexer_.nextToken();
+        if (current_.type != TOK_IDENTIFIER) {
+            error("Expected enum type name after '" + first_name + ".'");
+            return false;
+        }
+        def.tag_enum.package_name = first_name;
+        def.tag_enum.custom_name = current_.value;
+        current_ = lexer_.nextToken();
+    } else {
+        def.tag_enum.custom_name = first_name;
+    }
+
+    expect(TOK_LBRACE);
+    while (!has_error_ && current_.type != TOK_RBRACE && current_.type != TOK_EOF) {
+        UnionBranchDef branch;
+        if (!parseType(branch.type)) break;
+        Token branch_name = expect(TOK_IDENTIFIER);
+        branch.name = branch_name.value;
+        expect(TOK_EQUAL);
+        if (current_.type != TOK_IDENTIFIER) {
+            errorAtCurrent("Union branch tag must be an enum member identifier, "
+                           "not a numeric literal or other token");
+            break;
+        }
+        branch.tag_member = current_.value;
+        current_ = lexer_.nextToken();
+        expect(TOK_SEMICOLON);
+        if (has_error_) break;
+        def.branches.push_back(branch);
+    }
+    if (!has_error_) expect(TOK_RBRACE);
+    if (!has_error_ && current_.type == TOK_SEMICOLON) {
+        current_ = lexer_.nextToken();
+    }
+    ast.unions.push_back(def);
     return !has_error_;
 }
 

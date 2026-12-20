@@ -152,6 +152,19 @@ inline size_t minimumWireSize(const TypeRef& type) {
     case TYPE_INT64:
     case TYPE_UINT64:
     case TYPE_FLOAT64: return 8;
+    case TYPE_CUSTOM:
+        if (type.custom_kind == CUSTOM_ENUM) {
+            switch (type.enum_underlying) {
+            case TYPE_INT8:
+            case TYPE_UINT8: return 1;
+            case TYPE_INT16:
+            case TYPE_UINT16: return 2;
+            case TYPE_INT32:
+            case TYPE_UINT32: return 4;
+            default: return 0;
+            }
+        }
+        return 0;
     default: return 0;
     }
 }
@@ -236,6 +249,125 @@ inline const AstFile* findTypeAst(const AstFile& owner, const ParseContext& cont
     return it == context.loaded_packages.end() ? NULL : &it->second;
 }
 
+/* @brief 在包 AST 中查找枚举定义 */
+inline const EnumDef* findEnumDef(const AstFile& owner, const ParseContext& context,
+                                  const std::string& package, const std::string& name) {
+    const AstFile* ast = findTypeAst(owner, context, package);
+    if (!ast) return NULL;
+    for (size_t i = 0; i < ast->enums.size(); ++i) {
+        if (ast->enums[i].name == name) return &ast->enums[i];
+    }
+    return NULL;
+}
+
+/* @brief 在包 AST 中查找 union 定义 */
+inline const UnionDef* findUnionDef(const AstFile& owner, const ParseContext& context,
+                                    const std::string& package, const std::string& name) {
+    const AstFile* ast = findTypeAst(owner, context, package);
+    if (!ast) return NULL;
+    for (size_t i = 0; i < ast->unions.size(); ++i) {
+        if (ast->unions[i].name == name) return &ast->unions[i];
+    }
+    return NULL;
+}
+
+/* @brief 生成 C 枚举常量名：<PKG>_<ENUM>_<VALUE>（三段均大写） */
+inline std::string cEnumConstantName(const std::string& pkg, const std::string& enum_name,
+                                     const std::string& value_name) {
+    return sanitizeIdentifierPrefix(pkg) + "_" +
+           sanitizeIdentifierPrefix(enum_name) + "_" +
+           sanitizeIdentifierPrefix(value_name);
+}
+
+/* @brief 值类型定义顺序（struct/topic/union 混合拓扑序，用于 C/C++ 头文件生成） */
+enum ValueTypeOrderKind { VALUE_TYPE_STRUCT, VALUE_TYPE_TOPIC, VALUE_TYPE_UNION };
+struct ValueTypeOrderEntry {
+    ValueTypeOrderKind kind;
+    size_t index;
+};
+
+struct ValueTypeOrderBuilder {
+    const AstFile& ast;
+    std::map<std::string, size_t> structs;
+    std::map<std::string, size_t> topics;
+    std::map<std::string, size_t> unions;
+    std::map<std::string, int> states;
+    std::vector<ValueTypeOrderEntry> order;
+
+    explicit ValueTypeOrderBuilder(const AstFile& a) : ast(a) {
+        for (size_t i = 0; i < ast.structs.size(); ++i)
+            structs[ast.structs[i].name] = i;
+        for (size_t i = 0; i < ast.topics.size(); ++i)
+            topics[ast.topics[i].name] = i;
+        for (size_t i = 0; i < ast.unions.size(); ++i)
+            unions[ast.unions[i].name] = i;
+    }
+
+    void visitRef(const TypeRef& type) {
+        if (type.isArray()) {
+            // C++ 的 array<T> 是 std::vector<T>，C 的数组结构体持有 T*
+            // 并依赖前置声明；数组是间接容器，不计入完整按值依赖。
+            return;
+        }
+        if (!type.isCustom()) return;
+        if (!type.package_name.empty() && type.package_name != ast.package_name) return;
+        std::map<std::string, size_t>::const_iterator s = structs.find(type.custom_name);
+        if (s != structs.end()) { visitStruct(s->second); return; }
+        std::map<std::string, size_t>::const_iterator t = topics.find(type.custom_name);
+        if (t != topics.end()) { visitTopic(t->second); return; }
+        std::map<std::string, size_t>::const_iterator u = unions.find(type.custom_name);
+        if (u != unions.end()) visitUnion(u->second);
+    }
+
+    void visitStruct(size_t index) {
+        const std::string key = "S|" + ast.structs[index].name;
+        if (states[key] == 2) return;
+        if (states[key] == 1) return; // 环已由语义校验拒绝
+        states[key] = 1;
+        for (size_t i = 0; i < ast.structs[index].fields.size(); ++i)
+            visitRef(ast.structs[index].fields[i].type);
+        states[key] = 2;
+        ValueTypeOrderEntry e; e.kind = VALUE_TYPE_STRUCT; e.index = index;
+        order.push_back(e);
+    }
+
+    void visitTopic(size_t index) {
+        const std::string key = "T|" + ast.topics[index].name;
+        if (states[key] == 2) return;
+        if (states[key] == 1) return;
+        states[key] = 1;
+        for (size_t i = 0; i < ast.topics[index].fields.size(); ++i)
+            visitRef(ast.topics[index].fields[i].type);
+        states[key] = 2;
+        ValueTypeOrderEntry e; e.kind = VALUE_TYPE_TOPIC; e.index = index;
+        order.push_back(e);
+    }
+
+    void visitUnion(size_t index) {
+        const std::string key = "U|" + ast.unions[index].name;
+        if (states[key] == 2) return;
+        if (states[key] == 1) return;
+        states[key] = 1;
+        for (size_t i = 0; i < ast.unions[index].branches.size(); ++i)
+            visitRef(ast.unions[index].branches[i].type);
+        states[key] = 2;
+        ValueTypeOrderEntry e; e.kind = VALUE_TYPE_UNION; e.index = index;
+        order.push_back(e);
+    }
+
+    std::vector<ValueTypeOrderEntry> build() {
+        for (size_t i = 0; i < ast.structs.size(); ++i) visitStruct(i);
+        for (size_t i = 0; i < ast.topics.size(); ++i) visitTopic(i);
+        for (size_t i = 0; i < ast.unions.size(); ++i) visitUnion(i);
+        return order;
+    }
+};
+
+inline std::vector<ValueTypeOrderEntry> orderedValueTypes(const AstFile& ast) {
+    ValueTypeOrderBuilder builder(ast);
+    return builder.build();
+}
+
 /* @brief 获取包生成代码的输出基名（不含 .h/.cpp 后缀）
  * @param[in] context 全量解析上下文
  * @param[in] package 目标包名
@@ -291,6 +423,44 @@ inline uint32_t hashTypeRef(const TypeRef& t, const AstFile& ast,
 
         const AstFile* type_ast = findTypeAst(ast, context, package);
         if (!type_ast) {
+            return hash;
+        }
+
+        // enum：只包含类型身份 + 底层类型，不包含值列表，新增枚举值不改变既有 hash。
+        for (size_t i = 0; i < type_ast->enums.size(); ++i) {
+            if (type_ast->enums[i].name == t.custom_name) {
+                hash = fnv1a_combine(hash, fnv1a_hash("enum"));
+                hash = fnv1a_combine(hash,
+                    fnv1a_hash(primitiveHashName(type_ast->enums[i].underlying)));
+                return hash;
+            }
+        }
+
+        // union：包含绑定 enum 的身份/底层类型以及全部分支签名（含分支名、tag 名与数值）。
+        for (size_t i = 0; i < type_ast->unions.size(); ++i) {
+            const UnionDef& definition = type_ast->unions[i];
+            if (definition.name != t.custom_name) continue;
+            visited.insert(fqn);
+            hash = fnv1a_combine(hash, fnv1a_hash("union"));
+            const std::string tag_package = definition.tag_enum.package_name.empty()
+                ? package : definition.tag_enum.package_name;
+            hash = fnv1a_combine(hash,
+                fnv1a_hash(tag_package + "." + definition.tag_enum.custom_name));
+            const EnumDef* bound_enum = findEnumDef(*type_ast, context, tag_package,
+                                                    definition.tag_enum.custom_name);
+            PrimitiveType underlying = bound_enum
+                ? bound_enum->underlying : definition.tag_enum.enum_underlying;
+            hash = fnv1a_combine(hash, fnv1a_hash(primitiveHashName(underlying)));
+            hash = fnv1a_combine(hash,
+                static_cast<uint32_t>(definition.branches.size()));
+            for (size_t j = 0; j < definition.branches.size(); ++j) {
+                const UnionBranchDef& branch = definition.branches[j];
+                hash = fnv1a_combine(hash, fnv1a_hash(branch.name));
+                hash = fnv1a_combine(hash, fnv1a_hash(branch.tag_member));
+                hash = fnv1a_combine(hash, static_cast<uint32_t>(branch.tag_value));
+                hash = fnv1a_combine(hash,
+                    hashTypeRef(branch.type, *type_ast, context, visited));
+            }
             return hash;
         }
 

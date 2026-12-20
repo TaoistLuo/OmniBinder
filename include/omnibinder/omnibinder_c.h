@@ -155,6 +155,9 @@ const uint8_t* omni_buffer_data(const omni_buffer_t* buf);
 size_t         omni_buffer_size(const omni_buffer_t* buf);
 size_t         omni_buffer_remaining(const omni_buffer_t* buf);
 int            omni_buffer_read_ok(const omni_buffer_t* buf);
+/* @brief 查询底层写入是否仍有效（容量分配/长度检查失败后为 0）
+ * @note 生成代码的 `*_serialize` 返回 int，可用本函数区分底层写入失败。 */
+int            omni_buffer_write_ok(const omni_buffer_t* buf);
 void           omni_buffer_clear_error(omni_buffer_t* buf);
 void           omni_buffer_mark_error(omni_buffer_t* buf, int32_t error_code);
 int32_t        omni_buffer_error(const omni_buffer_t* buf);

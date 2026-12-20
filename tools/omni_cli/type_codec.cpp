@@ -73,6 +73,26 @@ const omnic::StructDef* TypeCodec::findStruct(const std::string& name, const std
     return NULL;
 }
 
+const omnic::EnumDef* TypeCodec::findEnum(const std::string& name, const std::string& package) {
+    std::map<std::string, omnic::AstFile>::const_iterator it = ctx_.loaded_packages.find(package);
+    if (it == ctx_.loaded_packages.end()) return NULL;
+    const omnic::AstFile& ast = it->second;
+    for (size_t i = 0; i < ast.enums.size(); ++i) {
+        if (ast.enums[i].name == name) return &ast.enums[i];
+    }
+    return NULL;
+}
+
+const omnic::UnionDef* TypeCodec::findUnion(const std::string& name, const std::string& package) {
+    std::map<std::string, omnic::AstFile>::const_iterator it = ctx_.loaded_packages.find(package);
+    if (it == ctx_.loaded_packages.end()) return NULL;
+    const omnic::AstFile& ast = it->second;
+    for (size_t i = 0; i < ast.unions.size(); ++i) {
+        if (ast.unions[i].name == name) return &ast.unions[i];
+    }
+    return NULL;
+}
+
 bool TypeCodec::encodePrimitive(const simple_json::Value& json, const omnic::TypeRef& type, omnibinder::Buffer& buf) {
     switch (type.primitive) {
     case omnic::TYPE_BOOL:
@@ -346,14 +366,122 @@ bool TypeCodec::decodeArray(omnibinder::Buffer& buf, const omnic::TypeRef& eleme
     return true;
 }
 
+bool TypeCodec::encodeEnum(const simple_json::Value& json, const omnic::EnumDef& enumDef,
+                           omnibinder::Buffer& buf) {
+    omnic::TypeRef underlying;
+    underlying.primitive = enumDef.underlying;
+    if (json.isString()) {
+        const std::string& name = json.asString();
+        for (size_t i = 0; i < enumDef.values.size(); ++i) {
+            if (enumDef.values[i].name == name) {
+                simple_json::Value numeric(enumDef.values[i].value);
+                return encodePrimitive(numeric, underlying, buf);
+            }
+        }
+        fprintf(stderr, "Error: Unknown value '%s' for enum %s\n",
+                name.c_str(), enumDef.name.c_str());
+        return false;
+    }
+    if (json.isNumber()) {
+        return encodePrimitive(json, underlying, buf);
+    }
+    fprintf(stderr, "Error: Expected enum name string or integer for enum %s\n",
+            enumDef.name.c_str());
+    return false;
+}
+
+bool TypeCodec::decodeEnum(omnibinder::Buffer& buf, const omnic::EnumDef& enumDef,
+                           simple_json::Value& json) {
+    omnic::TypeRef underlying;
+    underlying.primitive = enumDef.underlying;
+    simple_json::Value numeric;
+    if (!decodePrimitive(buf, underlying, numeric)) return false;
+    const int64_t raw = numeric.asInt64();
+    for (size_t i = 0; i < enumDef.values.size(); ++i) {
+        if (enumDef.values[i].value == raw) {
+            json = simple_json::Value(enumDef.values[i].name);
+            return true;
+        }
+    }
+    json = simple_json::Value(raw);
+    return true;
+}
+
+bool TypeCodec::encodeUnion(const simple_json::Value& json, const omnic::UnionDef& unionDef,
+                            const std::string& package, omnibinder::Buffer& buf) {
+    if (!json.isObject()) {
+        fprintf(stderr, "Error: Expected JSON object for union %s\n", unionDef.name.c_str());
+        return false;
+    }
+    const std::string tag_pkg = unionDef.tag_enum.package_name.empty()
+        ? package : unionDef.tag_enum.package_name;
+    const omnic::EnumDef* tag_enum = findEnum(unionDef.tag_enum.custom_name, tag_pkg);
+    omnic::TypeRef tag_type;
+    tag_type.primitive = tag_enum ? tag_enum->underlying : unionDef.tag_enum.enum_underlying;
+    const std::map<std::string, simple_json::Value>& fields = json.getObject();
+    if (fields.empty()) {
+        simple_json::Value zero(static_cast<int64_t>(0));
+        return encodePrimitive(zero, tag_type, buf);
+    }
+    if (fields.size() > 1) {
+        fprintf(stderr, "Error: union %s expects a single-key object or {}\n",
+                unionDef.name.c_str());
+        return false;
+    }
+    const std::string& branch_name = fields.begin()->first;
+    const omnic::UnionBranchDef* branch = NULL;
+    for (size_t i = 0; i < unionDef.branches.size(); ++i) {
+        if (unionDef.branches[i].name == branch_name) {
+            branch = &unionDef.branches[i];
+            break;
+        }
+    }
+    if (!branch) {
+        fprintf(stderr, "Error: Unknown branch '%s' for union %s\n",
+                branch_name.c_str(), unionDef.name.c_str());
+        return false;
+    }
+    simple_json::Value tag_value(branch->tag_value);
+    if (!encodePrimitive(tag_value, tag_type, buf)) return false;
+    return encodeToBuffer(fields.begin()->second, branch->type, package, buf);
+}
+
+bool TypeCodec::decodeUnion(omnibinder::Buffer& buf, const omnic::UnionDef& unionDef,
+                            const std::string& package, simple_json::Value& json) {
+    const std::string tag_pkg = unionDef.tag_enum.package_name.empty()
+        ? package : unionDef.tag_enum.package_name;
+    const omnic::EnumDef* tag_enum = findEnum(unionDef.tag_enum.custom_name, tag_pkg);
+    omnic::TypeRef tag_type;
+    tag_type.primitive = tag_enum ? tag_enum->underlying : unionDef.tag_enum.enum_underlying;
+    simple_json::Value tag_json;
+    if (!decodePrimitive(buf, tag_type, tag_json)) return false;
+    const int64_t tag = tag_json.asInt64();
+    json.setObject();
+    if (tag == 0) return true;
+    for (size_t i = 0; i < unionDef.branches.size(); ++i) {
+        const omnic::UnionBranchDef& branch = unionDef.branches[i];
+        if (branch.tag_value != tag) continue;
+        simple_json::Value branch_json;
+        if (!decodeFromBuffer(buf, branch.type, package, branch_json)) return false;
+        json.set(branch.name, branch_json);
+        return true;
+    }
+    fprintf(stderr, "Error: Unknown tag value %lld for union %s\n",
+            static_cast<long long>(tag), unionDef.name.c_str());
+    return false;
+}
+
 bool TypeCodec::encodeToBuffer(const simple_json::Value& json, const omnic::TypeRef& type,
                                 const std::string& package, omnibinder::Buffer& buf) {
     if (type.primitive == omnic::TYPE_CUSTOM) {
-        // 自定义结构体
         std::string structPackage = type.package_name.empty() ? package : type.package_name;
+        const omnic::EnumDef* enumDef = findEnum(type.custom_name, structPackage);
+        if (enumDef) return encodeEnum(json, *enumDef, buf);
+        const omnic::UnionDef* unionDef = findUnion(type.custom_name, structPackage);
+        if (unionDef) return encodeUnion(json, *unionDef, structPackage, buf);
         const omnic::StructDef* structDef = findStruct(type.custom_name, structPackage);
         if (!structDef) {
-            fprintf(stderr, "Error: Cannot find struct %s in package %s\n",
+            fprintf(stderr, "Error: Cannot find type %s in package %s\n",
                     type.custom_name.c_str(), structPackage.c_str());
             return false;
         }
@@ -374,11 +502,14 @@ bool TypeCodec::encodeToBuffer(const simple_json::Value& json, const omnic::Type
 bool TypeCodec::decodeFromBuffer(omnibinder::Buffer& buf, const omnic::TypeRef& type,
                                   const std::string& package, simple_json::Value& json) {
     if (type.primitive == omnic::TYPE_CUSTOM) {
-        // 自定义结构体
         std::string structPackage = type.package_name.empty() ? package : type.package_name;
+        const omnic::EnumDef* enumDef = findEnum(type.custom_name, structPackage);
+        if (enumDef) return decodeEnum(buf, *enumDef, json);
+        const omnic::UnionDef* unionDef = findUnion(type.custom_name, structPackage);
+        if (unionDef) return decodeUnion(buf, *unionDef, structPackage, json);
         const omnic::StructDef* structDef = findStruct(type.custom_name, structPackage);
         if (!structDef) {
-            fprintf(stderr, "Error: Cannot find struct %s in package %s\n",
+            fprintf(stderr, "Error: Cannot find type %s in package %s\n",
                     type.custom_name.c_str(), structPackage.c_str());
             return false;
         }

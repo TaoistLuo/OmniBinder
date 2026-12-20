@@ -1,0 +1,93 @@
+package eudemo;
+
+enum Mode : uint8 {
+    OFFLINE = 0,
+    ONLINE,
+    FAULT = 5,
+}
+
+enum PayloadTag : uint8 {
+    PAYLOAD_UNSET   = 0,
+    PAYLOAD_CODE    = 1,
+    PAYLOAD_TEXT    = 2,
+    PAYLOAD_DATA    = 3,
+    PAYLOAD_BLOB    = 4,
+    PAYLOAD_MODES   = 5,
+    PAYLOAD_WRAPPED = 6,
+    PAYLOAD_MODE    = 7,
+}
+
+struct SensorData {
+    int32  sensor_id;
+    Mode   mode;
+    string label;
+}
+
+struct ModeHolder {
+    Mode mode;
+}
+
+union Payload : PayloadTag {
+    int32      code  = PAYLOAD_CODE;
+    string     text  = PAYLOAD_TEXT;
+    SensorData data  = PAYLOAD_DATA;
+    bytes      blob  = PAYLOAD_BLOB;
+    array<Mode> modes = PAYLOAD_MODES;
+    Mode       mode  = PAYLOAD_MODE;
+}
+
+union Wrapped : PayloadTag {
+    Payload payload = PAYLOAD_WRAPPED;
+}
+
+struct Envelope {
+    Mode   mode;
+    Payload payload;
+    Wrapped wrapped;
+    array<Payload> payloads;
+    array<Mode> modes;
+    array<array<Payload>> nested;
+}
+
+struct ViaArray {
+    array<Payload> payloads;
+    array<array<Payload>> nested;
+}
+
+struct ViaArrayBox {
+    array<Box> boxes;
+}
+
+enum BoxTag : uint8 {
+    BOX_UNSET = 0,
+    BOX_ENVELOPE = 1,
+    BOX_CODE = 2,
+    BOX_METRIC = 3,
+}
+
+topic Metric {
+    Mode mode;
+}
+
+union Box : BoxTag {
+    Envelope envelope = BOX_ENVELOPE;
+    int32    code     = BOX_CODE;
+    Metric   metric   = BOX_METRIC;
+}
+
+union BackRef : BoxTag {
+    ViaArrayBox via = BOX_CODE;
+}
+
+topic Status {
+    Envelope envelope;
+    Mode mode;
+}
+
+service Echo {
+    Payload echo(Payload value);
+    Mode getMode(Mode value);
+    array<Payload> list(array<Payload> values);
+    Envelope swap(Envelope value);
+    publishes Status;
+}

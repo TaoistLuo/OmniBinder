@@ -122,6 +122,44 @@ TEST(OmniCliPreCodeTest, UnknownTypeReturnsError) {
     EXPECT_FALSE(omni_cli::buildMethodParamTemplateByName(ctx, "demo", "", arg, error));
 }
 
+TEST(OmniCliPreCodeTest, BuildsEnumNameAndUnionUnsetTemplates) {
+    const char* idl =
+        "package demo;\n"
+        "enum Mode : uint8 { OFFLINE = 0, ONLINE = 1 }\n"
+        "enum ValueTag : uint8 { VALUE_UNSET = 0, VALUE_CODE = 1, VALUE_TEXT = 2 }\n"
+        "union Value : ValueTag {\n"
+        "    int32 code = VALUE_CODE;\n"
+        "    string text = VALUE_TEXT;\n"
+        "}\n"
+        "struct Msg {\n"
+        "    Mode mode;\n"
+        "    Value value;\n"
+        "    array<Value> values;\n"
+        "    array<Mode> modes;\n"
+        "}\n";
+    omnic::ParseContext ctx;
+    ASSERT_TRUE(parseDemo(idl, ctx));
+    std::string arg;
+    std::string error;
+
+    ASSERT_TRUE(omni_cli::buildMethodParamTemplateByName(ctx, "demo", "Mode", arg, error))
+        << error;
+    EXPECT_EQ(arg, "OFFLINE");
+    ASSERT_TRUE(omni_cli::buildMethodParamTemplateByName(ctx, "demo", "Value", arg, error))
+        << error;
+    EXPECT_EQ(arg, "{}");
+    ASSERT_TRUE(omni_cli::buildMethodParamTemplateByName(ctx, "demo", "Msg", arg, error))
+        << error;
+    EXPECT_EQ(arg, "{\"mode\":\"OFFLINE\",\"modes\":[\"OFFLINE\"],"
+                   "\"value\":{},\"values\":[{}]}");
+    ASSERT_TRUE(omni_cli::buildMethodParamTemplateByName(
+        ctx, "demo", "std::vector<Value>", arg, error)) << error;
+    EXPECT_EQ(arg, "[{}]");
+    ASSERT_TRUE(omni_cli::buildMethodParamTemplateByName(
+        ctx, "demo", "std::vector<Mode>", arg, error)) << error;
+    EXPECT_EQ(arg, "[\"OFFLINE\"]");
+}
+
 TEST(OmniCliPreCodeTest, FormatsCompleteCopyableCallCommand) {
     omni_cli::PreCodeInvocation inv;
     inv.program = "./target/bin/omni-cli";

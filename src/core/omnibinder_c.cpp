@@ -226,6 +226,10 @@ int omni_buffer_read_ok(const omni_buffer_t* buf) {
     return (buf && buf->read_ok) ? 1 : 0;
 }
 
+int omni_buffer_write_ok(const omni_buffer_t* buf) {
+    return (buf && buf->buf.writeOk()) ? 1 : 0;
+}
+
 void omni_buffer_clear_error(omni_buffer_t* buf) {
     if (buf) {
         buf->read_ok = true;

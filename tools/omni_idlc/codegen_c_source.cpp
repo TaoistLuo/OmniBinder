@@ -28,6 +28,31 @@ static std::string cDestroyPrefix(const TypeRef& type, const std::string& pkg) {
     return std::string();
 }
 
+static const char* cScalarReadFunc(const TypeRef& type) {
+    if (isCEnumType(type)) return primitiveReadFunc(type.enum_underlying);
+    return primitiveReadFunc(type.primitive);
+}
+
+static const char* cScalarWriteFunc(const TypeRef& type) {
+    if (isCEnumType(type)) return primitiveWriteFunc(type.enum_underlying);
+    return primitiveWriteFunc(type.primitive);
+}
+
+static void emitScalarRead(std::ostream& os, const TypeRef& type,
+                           const std::string& var, const std::string& buf,
+                           const std::string& indent) {
+    const char* fn = cScalarReadFunc(type);
+    if (fn) os << indent << var << " = " << fn << "(" << buf << ");\n";
+    else os << indent << var << " = 0;\n";
+}
+
+static void emitScalarWrite(std::ostream& os, const TypeRef& type,
+                            const std::string& var, const std::string& buf,
+                            const std::string& indent) {
+    const char* fn = cScalarWriteFunc(type);
+    if (fn) os << indent << fn << "(" << buf << ", " << var << ");\n";
+}
+
 static void emitPrimitiveRead(std::ostream& os, PrimitiveType p,
                               const std::string& var, const std::string& buf,
                               const std::string& indent) {
@@ -51,7 +76,7 @@ static void emitPrimitiveWrite(std::ostream& os, PrimitiveType p,
 static void emitValueInit(std::ostream& os, const TypeRef& type,
                           const std::string& expr, const std::string& pkg,
                           const std::string& indent) {
-    if (type.isCustom() || type.isArray()) {
+    if (isCCompositeValueType(type)) {
         os << indent << cDestroyPrefix(type, pkg) << "_init(&" << expr << ");\n";
     }
 }
@@ -61,7 +86,7 @@ static void emitValueDestroy(std::ostream& os, const TypeRef& type,
                              const std::string& indent) {
     if (type.primitive == TYPE_STRING || type.primitive == TYPE_BYTES) {
         os << indent << "if (" << expr << ") { omni_free(" << expr << "); }\n";
-    } else if (type.isCustom() || type.isArray()) {
+    } else if (isCCompositeValueType(type)) {
         os << indent << cDestroyPrefix(type, pkg) << "_destroy(&" << expr << ");\n";
     }
 }
@@ -69,13 +94,20 @@ static void emitValueDestroy(std::ostream& os, const TypeRef& type,
 static void emitValueSerialize(std::ostream& os, const TypeRef& type,
                                const std::string& expr, const std::string& len_expr,
                                const std::string& buf, const std::string& pkg,
-                               const std::string& indent) {
+                               const std::string& indent,
+                               const std::string& fail_action) {
+    if (isCEnumType(type)) {
+        emitScalarWrite(os, type, expr, buf, indent);
+        return;
+    }
     if (type.isArray()) {
-        os << indent << cArrayTypeName(type, pkg) << "_serialize(&" << expr << ", " << buf << ");\n";
+        os << indent << "if (!" << cArrayTypeName(type, pkg) << "_serialize(&" << expr
+           << ", " << buf << ")) { " << fail_action << " }\n";
         return;
     }
     if (type.isCustom()) {
-        os << indent << cTypePrefix(type, pkg) << "_serialize(&" << expr << ", " << buf << ");\n";
+        os << indent << "if (!" << cTypePrefix(type, pkg) << "_serialize(&" << expr
+           << ", " << buf << ")) { " << fail_action << " }\n";
         return;
     }
     if (type.primitive == TYPE_STRING) {
@@ -94,6 +126,11 @@ static void emitValueDeserialize(std::ostream& os, const TypeRef& type,
                                  const std::string& expr, const std::string& len_expr,
                                  const std::string& buf, const std::string& pkg,
                                  const std::string& indent, const std::string& fail_action) {
+    if (isCEnumType(type)) {
+        emitScalarRead(os, type, expr, buf, indent);
+        os << indent << "if (!omni_buffer_read_ok(" << buf << ")) { " << fail_action << "; }\n";
+        return;
+    }
     if (type.isArray()) {
         os << indent << "if (!" << cArrayTypeName(type, pkg) << "_deserialize(&" << expr << ", " << buf << ")) { " << fail_action << "; }\n";
         return;
@@ -145,7 +182,7 @@ static void emitArrayTypeDefinitions(std::ostream& os, const TypeRef& type,
         os << "        omni_free(self->data);\n";
         os << "    }\n";
         os << "    if (self->lens) { omni_free(self->lens); }\n";
-    } else if (element.isCustom() || element.isArray()) {
+    } else if (isCCompositeValueType(element)) {
         os << "    uint32_t i = 0;\n";
         os << "    if (self->data) {\n";
         os << "        for (i = 0; i < self->count; ++i) {\n";
@@ -163,13 +200,16 @@ static void emitArrayTypeDefinitions(std::ostream& os, const TypeRef& type,
     os << "    self->count = 0;\n";
     os << "}\n\n";
 
-    os << "void " << type_name << "_serialize(const " << type_name << "* self, omni_buffer_t* buf) {\n";
+    os << "int " << type_name << "_serialize(const " << type_name << "* self, omni_buffer_t* buf) {\n";
+    os << "    if (!self || !buf) { return 0; }\n";
     os << "    uint32_t i = 0;\n";
     os << "    omni_buffer_write_uint32(buf, self->count);\n";
     os << "    for (i = 0; i < self->count; ++i) {\n";
     std::string len_expr = arrayElementNeedsLengths(element) ? "self->lens[i]" : "0";
-    emitValueSerialize(os, element, "self->data[i]", len_expr, "buf", pkg, "        ");
+    emitValueSerialize(os, element, "self->data[i]", len_expr, "buf", pkg, "        ",
+                       "return 0;");
     os << "    }\n";
+    os << "    return omni_buffer_write_ok(buf) ? 1 : 0;\n";
     os << "}\n\n";
 
     os << "int " << type_name << "_deserialize(" << type_name << "* self, omni_buffer_t* buf) {\n";
@@ -204,7 +244,7 @@ static void emitArrayTypeDefinitions(std::ostream& os, const TypeRef& type,
         os << "    if (!self->lens) { omni_free(self->data); self->data = NULL; self->count = 0; return 0; }\n";
     }
     os << "    for (i = 0; i < self->count; ++i) {\n";
-    if (element.isCustom() || element.isArray()) {
+    if (isCCompositeValueType(element)) {
         emitValueInit(os, element, "self->data[i]", pkg, "        ");
     }
     std::string read_len_expr = arrayElementNeedsLengths(element) ? "self->lens[i]" : "0";
@@ -242,7 +282,7 @@ static void emitInitDestroy(std::ostream& os, const std::string& tname,
         } else if (f.type.isArray()) {
             has_destroy_logic = true;
             os << "    " << cArrayTypeName(f.type, pkg) << "_destroy(&self->" << f.name << ");\n";
-        } else if (f.type.primitive == TYPE_CUSTOM) {
+        } else if (f.type.primitive == TYPE_CUSTOM && !isCEnumType(f.type)) {
             has_destroy_logic = true;
             std::string cpkg = f.type.package_name.empty() ? pkg : f.type.package_name;
             os << "    " << cpkg << "_" << f.type.custom_name << "_destroy(&self->" << f.name << ");\n";
@@ -251,6 +291,227 @@ static void emitInitDestroy(std::ostream& os, const std::string& tname,
     if (!has_destroy_logic) {
         os << "    (void)self;\n";
     }
+    os << "}\n\n";
+}
+
+static std::string cEnumUnderlyingTypeSource(PrimitiveType p) {
+    switch (p) {
+    case TYPE_INT8:   return "int8_t";
+    case TYPE_UINT8:  return "uint8_t";
+    case TYPE_INT16:  return "int16_t";
+    case TYPE_UINT16: return "uint16_t";
+    case TYPE_INT32:  return "int32_t";
+    case TYPE_UINT32: return "uint32_t";
+    default:          return "int32_t";
+    }
+}
+
+static std::string cUnionTagConstant(const UnionDef& u, const UnionBranchDef& branch,
+                                     const std::string& pkg) {
+    const std::string enum_pkg = u.tag_enum.package_name.empty()
+        ? pkg : u.tag_enum.package_name;
+    return cEnumConstantName(enum_pkg, u.tag_enum.custom_name, branch.tag_member);
+}
+
+void CCodeGen::genUnionSource(const UnionDef& u, const AstFile& ast, std::ostream& os) {
+    (void)ast;
+    const std::string tname = pkg_ + "_" + u.name;
+    const std::string tag_type = cTypeName(u.tag_enum, pkg_);
+    const std::string under_type = cEnumUnderlyingTypeSource(u.tag_enum.enum_underlying);
+    const char* read_tag = primitiveReadFunc(u.tag_enum.enum_underlying);
+    const char* write_tag = primitiveWriteFunc(u.tag_enum.enum_underlying);
+
+    os << "void " << tname << "_init(" << tname << "* self) {\n";
+    os << "    if (!self) { return; }\n";
+    os << "    memset(self, 0, sizeof(*self));\n";
+    os << "}\n\n";
+
+    os << "void " << tname << "_clear(" << tname << "* self) {\n";
+    os << "    if (!self) { return; }\n";
+    os << "    switch (self->tag) {\n";
+    for (size_t i = 0; i < u.branches.size(); ++i) {
+        const UnionBranchDef& branch = u.branches[i];
+        os << "    case " << cUnionTagConstant(u, branch, pkg_) << ":\n";
+        if (branch.type.primitive == TYPE_STRING) {
+            os << "        if (self->value." << branch.name << ") {\n";
+            os << "            omni_free(self->value." << branch.name << ");\n";
+            os << "            self->value." << branch.name << " = NULL;\n";
+            os << "        }\n";
+        } else if (branch.type.primitive == TYPE_BYTES) {
+            os << "        if (self->value." << branch.name << ".data) {\n";
+            os << "            omni_free(self->value." << branch.name << ".data);\n";
+            os << "            self->value." << branch.name << ".data = NULL;\n";
+            os << "        }\n";
+            os << "        self->value." << branch.name << ".len = 0;\n";
+        } else if (isCCompositeValueType(branch.type)) {
+            os << "        " << cDestroyPrefix(branch.type, pkg_) << "_destroy(&self->value."
+               << branch.name << ");\n";
+        }
+        os << "        break;\n";
+    }
+    os << "    default: break;\n";
+    os << "    }\n";
+    os << "    self->tag = (" << tag_type << ")0;\n";
+    os << "}\n\n";
+
+    os << "void " << tname << "_destroy(" << tname << "* self) {\n";
+    os << "    " << tname << "_clear(self);\n";
+    os << "}\n\n";
+
+    for (size_t i = 0; i < u.branches.size(); ++i) {
+        const UnionBranchDef& branch = u.branches[i];
+        const std::string tag_const = cUnionTagConstant(u, branch, pkg_);
+        os << "void " << tname << "_set_" << branch.name << "(" << tname << "* self, ";
+        if (branch.type.primitive == TYPE_STRING) {
+            os << "const char* value";
+        } else if (branch.type.primitive == TYPE_BYTES) {
+            os << "const uint8_t* data, uint32_t len";
+        } else if (isCompositePointerType(branch.type)) {
+            os << "const " << cDeclaredTypeName(branch.type, pkg_) << "* value";
+        } else {
+            os << cDeclaredTypeName(branch.type, pkg_) << " value";
+        }
+        os << ") {\n";
+        os << "    if (!self) { return; }\n";
+        if (branch.type.primitive == TYPE_STRING) {
+            os << "    char* copy;\n";
+            os << "    if (!value) { " << tname << "_clear(self); return; }\n";
+            os << "    copy = omni_strdup(value);\n";
+            os << "    if (!copy) { return; }\n";
+            os << "    " << tname << "_clear(self);\n";
+            os << "    self->value." << branch.name << " = copy;\n";
+        } else if (branch.type.primitive == TYPE_BYTES) {
+            os << "    uint8_t* copy = NULL;\n";
+            os << "    if (len > 0) {\n";
+            os << "        if (!data) { return; }\n";
+            os << "        copy = (uint8_t*)omni_malloc((size_t)len);\n";
+            os << "        if (!copy) { return; }\n";
+            os << "        memcpy(copy, data, len);\n";
+            os << "    }\n";
+            os << "    " << tname << "_clear(self);\n";
+            os << "    self->value." << branch.name << ".data = copy;\n";
+            os << "    self->value." << branch.name << ".len = len;\n";
+        } else if (isCompositePointerType(branch.type)) {
+            const std::string ctype = cTypeName(branch.type, pkg_);
+            const std::string cpfx = cDestroyPrefix(branch.type, pkg_);
+            os << "    " << ctype << " tmp;\n";
+            os << "    omni_buffer_t* buf;\n";
+            os << "    if (!value) { " << tname << "_clear(self); return; }\n";
+            os << "    " << cpfx << "_init(&tmp);\n";
+            os << "    buf = omni_buffer_create();\n";
+            os << "    if (!buf) { " << cpfx << "_destroy(&tmp); return; }\n";
+            os << "    if (!" << cpfx << "_serialize(value, buf)) {\n";
+            os << "        " << cpfx << "_destroy(&tmp);\n";
+            os << "        omni_buffer_destroy(buf);\n";
+            os << "        return;\n";
+            os << "    }\n";
+            // 生成的 serialize 已显式返回 int；这里再检查 buffer error，确保
+            // 即使实现返回成功但已标记未知 tag 等错误，也不会在 deserialize
+            // 清除 error 后被误当成成功并覆盖旧分支。
+            os << "    if (omni_buffer_error(buf) != 0) {\n";
+            os << "        " << cpfx << "_destroy(&tmp);\n";
+            os << "        omni_buffer_destroy(buf);\n";
+            os << "        return;\n";
+            os << "    }\n";
+            os << "    if (!" << cpfx << "_deserialize(&tmp, buf)) {\n";
+            os << "        " << cpfx << "_destroy(&tmp);\n";
+            os << "        omni_buffer_destroy(buf);\n";
+            os << "        return;\n";
+            os << "    }\n";
+            os << "    omni_buffer_destroy(buf);\n";
+            os << "    " << tname << "_clear(self);\n";
+            os << "    self->value." << branch.name << " = tmp;\n";
+        } else {
+            os << "    " << tname << "_clear(self);\n";
+            os << "    self->value." << branch.name << " = value;\n";
+        }
+        os << "    self->tag = " << tag_const << ";\n";
+        os << "}\n\n";
+
+        os << "int " << tname << "_is_" << branch.name << "(const " << tname
+           << "* self) {\n";
+        os << "    return self && self->tag == " << tag_const << ";\n";
+        os << "}\n\n";
+    }
+
+    os << "const char* " << tname << "_tag_name(const " << tname << "* self) {\n";
+    os << "    if (!self) { return \"UNKNOWN\"; }\n";
+    os << "    switch (self->tag) {\n";
+    const std::string enum_pkg = u.tag_enum.package_name.empty()
+        ? pkg_ : u.tag_enum.package_name;
+    const EnumDef* bound_enum = findEnumDef(ast, *context_, enum_pkg,
+                                            u.tag_enum.custom_name);
+    if (bound_enum) {
+        for (size_t i = 0; i < bound_enum->values.size(); ++i) {
+            os << "    case " << cEnumConstantName(enum_pkg, bound_enum->name,
+                                                   bound_enum->values[i].name)
+               << ": return \"" << bound_enum->values[i].name << "\";\n";
+        }
+    }
+    os << "    default: return \"UNKNOWN\";\n";
+    os << "    }\n";
+    os << "}\n\n";
+
+    os << "int " << tname << "_serialize(const " << tname
+       << "* self, omni_buffer_t* buf) {\n";
+    os << "    if (!self || !buf) { return 0; }\n";
+    os << "    if (self->tag == 0) {\n";
+    os << "        " << write_tag << "(buf, (" << under_type << ")0);\n";
+    os << "        return omni_buffer_write_ok(buf) ? 1 : 0;\n";
+    os << "    }\n";
+    os << "    switch (self->tag) {\n";
+    for (size_t i = 0; i < u.branches.size(); ++i) {
+        const UnionBranchDef& branch = u.branches[i];
+        os << "    case " << cUnionTagConstant(u, branch, pkg_) << ":\n";
+        os << "        " << write_tag << "(buf, self->tag);\n";
+        if (branch.type.primitive == TYPE_BYTES) {
+            emitValueSerialize(os, branch.type,
+                               "self->value." + branch.name + ".data",
+                               "self->value." + branch.name + ".len",
+                               "buf", pkg_, "        ", "return 0;");
+        } else {
+            emitValueSerialize(os, branch.type, "self->value." + branch.name,
+                               "0", "buf", pkg_, "        ", "return 0;");
+        }
+        os << "        if (omni_buffer_error(buf) != 0) { return 0; }\n";
+        os << "        return omni_buffer_write_ok(buf) ? 1 : 0;\n";
+    }
+    os << "    default:\n";
+    os << "        omni_buffer_mark_error(buf, OMNI_ERR_SERIALIZE);\n";
+    os << "        return 0;\n";
+    os << "    }\n";
+    os << "}\n\n";
+
+    os << "int " << tname << "_deserialize(" << tname << "* self, omni_buffer_t* buf) {\n";
+    os << "    if (!self || !buf) { return 0; }\n";
+    os << "    " << tname << "_destroy(self);\n";
+    os << "    " << tname << "_init(self);\n";
+    os << "    omni_buffer_clear_error(buf);\n";
+    os << "    self->tag = (" << tag_type << ")" << read_tag << "(buf);\n";
+    os << "    if (!omni_buffer_read_ok(buf)) { goto fail; }\n";
+    os << "    if (self->tag == 0) { return 1; }\n";
+    os << "    switch (self->tag) {\n";
+    for (size_t i = 0; i < u.branches.size(); ++i) {
+        const UnionBranchDef& branch = u.branches[i];
+        os << "    case " << cUnionTagConstant(u, branch, pkg_) << ": {\n";
+        if (branch.type.primitive == TYPE_BYTES) {
+            emitValueDeserialize(os, branch.type,
+                                 "self->value." + branch.name + ".data",
+                                 "self->value." + branch.name + ".len",
+                                 "buf", pkg_, "        ", "goto fail");
+        } else {
+            emitValueDeserialize(os, branch.type, "self->value." + branch.name,
+                                 "0", "buf", pkg_, "        ", "goto fail");
+        }
+        os << "        return 1;\n";
+        os << "    }\n";
+    }
+    os << "    default: goto fail;\n";
+    os << "    }\n";
+    os << "fail:\n";
+    os << "    " << tname << "_destroy(self);\n";
+    os << "    " << tname << "_init(self);\n";
+    os << "    return 0;\n";
     os << "}\n\n";
 }
 
@@ -286,6 +547,11 @@ void CCodeGen::generateSource(const AstFile& ast, std::ostream& os, const std::s
         emitStructDeserialize(tname, t.fields, os);
     }
 
+    // union 生命周期/访问器/序列化
+    for (size_t i = 0; i < ast.unions.size(); ++i) {
+        genUnionSource(ast.unions[i], ast, os);
+    }
+
     // 服务 Stub 与 Proxy 实现
     for (size_t i = 0; i < ast.services.size(); ++i) {
         genServiceStubSource(ast.services[i], ast, os);
@@ -296,7 +562,7 @@ void CCodeGen::generateSource(const AstFile& ast, std::ostream& os, const std::s
 void CCodeGen::genFieldSerialize(const FieldDef& f, const std::string& obj, std::ostream& os) {
     std::string name = obj + f.name;
     std::string len_name = f.type.primitive == TYPE_BYTES ? name + "_len" : "0";
-    emitValueSerialize(os, f.type, name, len_name, "buf", pkg_, "    ");
+    emitValueSerialize(os, f.type, name, len_name, "buf", pkg_, "    ", "return 0;");
 }
 
 void CCodeGen::genFieldDeserialize(const FieldDef& f, const std::string& obj, std::ostream& os) {
@@ -307,10 +573,12 @@ void CCodeGen::genFieldDeserialize(const FieldDef& f, const std::string& obj, st
 
 void CCodeGen::emitStructSerialize(const std::string& type_name,
                                    const std::vector<FieldDef>& fields, std::ostream& os) {
-    os << "void " << type_name << "_serialize(const " << type_name << "* self, omni_buffer_t* buf) {\n";
+    os << "int " << type_name << "_serialize(const " << type_name << "* self, omni_buffer_t* buf) {\n";
+    os << "    if (!self || !buf) { return 0; }\n";
     for (size_t i = 0; i < fields.size(); ++i) {
         genFieldSerialize(fields[i], "self->", os);
     }
+    os << "    return omni_buffer_write_ok(buf) ? 1 : 0;\n";
     os << "}\n\n";
 }
 
@@ -357,7 +625,7 @@ static void emitStubParamDeserialize(std::ostream& os, const MethodDef& m, const
     } else {
         std::string ptype = cTypeName(m.param.type, pkg);
         os << "        " << ptype << " " << m.param.name << " = ";
-        const char* rfn = primitiveReadFunc(m.param.type.primitive);
+        const char* rfn = cScalarReadFunc(m.param.type);
         if (rfn) {
             os << rfn << "(req);\n";
         } else {
@@ -371,7 +639,7 @@ static void emitStubResultDecl(std::ostream& os, const MethodDef& m, const std::
     if (m.return_type.isVoid()) {
         return;
     }
-    if (m.return_type.isArray() || m.return_type.isCustom()) {
+    if (isCCompositeValueType(m.return_type)) {
         std::string rtype = cTypeName(m.return_type, pkg);
         std::string rpfx = cDestroyPrefix(m.return_type, pkg);
         os << "        " << rtype << " result;\n";
@@ -414,22 +682,51 @@ static void emitStubCallbackCall(std::ostream& os, const MethodDef& m) {
     os << "        }\n";
 }
 
+static void emitStubSerializeFailureBody(std::ostream& os, const MethodDef& m,
+                                         const std::string& pkg,
+                                         const std::string& indent,
+                                         bool free_result_pointer) {
+    if (free_result_pointer) {
+        os << indent << "if (result) omni_free(result);\n";
+    }
+    if (m.has_param && isCompositePointerType(m.param.type)) {
+        os << indent << cDestroyPrefix(m.param.type, pkg) << "_destroy(&"
+           << m.param.name << ");\n";
+    } else if (m.has_param && isCStringLike(m.param.type)) {
+        os << indent << "if (" << m.param.name << ") omni_free(" << m.param.name << ");\n";
+    }
+    os << indent << "omni_buffer_destroy(req);\n";
+    os << indent << "return OMNI_ERR_SERIALIZE;\n";
+}
+
 static void emitStubResultSerialize(std::ostream& os, const MethodDef& m, const std::string& pkg) {
     if (m.return_type.isVoid()) {
         return;
     }
-    if (m.return_type.isArray() || m.return_type.isCustom()) {
+    if (isCCompositeValueType(m.return_type)) {
         std::string rpfx = cDestroyPrefix(m.return_type, pkg);
-        os << "        " << rpfx << "_serialize(&result, response);\n";
+        os << "        if (!" << rpfx << "_serialize(&result, response)) {\n";
+        os << "            " << rpfx << "_destroy(&result);\n";
+        emitStubSerializeFailureBody(os, m, pkg, "            ", false);
+        os << "        }\n";
         os << "        " << rpfx << "_destroy(&result);\n";
     } else if (m.return_type.primitive == TYPE_STRING) {
         os << "        omni_buffer_write_string(response, result, result ? (uint32_t)strlen(result) : 0);\n";
+        os << "        if (!omni_buffer_write_ok(response)) {\n";
+        emitStubSerializeFailureBody(os, m, pkg, "            ", true);
+        os << "        }\n";
         os << "        if (result) omni_free(result);\n";
     } else if (m.return_type.primitive == TYPE_BYTES) {
         os << "        omni_buffer_write_bytes(response, result, result_len);\n";
+        os << "        if (!omni_buffer_write_ok(response)) {\n";
+        emitStubSerializeFailureBody(os, m, pkg, "            ", true);
+        os << "        }\n";
         os << "        if (result) omni_free(result);\n";
     } else {
-        emitPrimitiveWrite(os, m.return_type.primitive, "result", "response", "        ");
+        emitScalarWrite(os, m.return_type, "result", "response", "        ");
+        os << "        if (!omni_buffer_write_ok(response)) {\n";
+        emitStubSerializeFailureBody(os, m, pkg, "            ", false);
+        os << "        }\n";
     }
 }
 
@@ -542,7 +839,10 @@ void CCodeGen::genServiceStubSource(const ServiceDef& svc, const AstFile& ast, s
 
         os << "void " << fn_name << "(omni_runtime_t* runtime, const " << topic_type << "* msg) {\n";
         os << "    omni_buffer_t* buf = omni_buffer_create();\n";
-        os << "    " << topic_type << "_serialize(msg, buf);\n";
+        os << "    if (!" << topic_type << "_serialize(msg, buf)) {\n";
+        os << "        omni_buffer_destroy(buf);\n";
+        os << "        return;\n";
+        os << "    }\n";
         os << "    omni_runtime_broadcast(runtime, 0x" << std::hex << tid << std::dec << "u, buf);\n";
         os << "    omni_buffer_destroy(buf);\n";
         os << "}\n\n";
@@ -777,15 +1077,24 @@ static void emitProxyMethodSource(std::ostream& os, const ServiceDef& svc, const
     if (m.has_param) {
         if (isCompositePointerType(m.param.type)) {
             std::string ppfx = cDestroyPrefix(m.param.type, pkg);
-            os << "    " << ppfx << "_serialize(" << m.param.name << ", req);\n";
+            os << "    if (!" << ppfx << "_serialize(" << m.param.name << ", req)) {\n";
+            os << "        omni_buffer_destroy(req);\n";
+            if (!m.return_type.isVoid()) os << "        omni_buffer_destroy(resp);\n";
+            os << (m.return_type.isVoid() ? "        return;\n" : "        return OMNI_ERR_SERIALIZE;\n");
+            os << "    }\n";
         } else if (m.param.type.primitive == TYPE_STRING) {
             os << "    omni_buffer_write_string(req, " << m.param.name << ", "
                << m.param.name << " ? (uint32_t)strlen(" << m.param.name << ") : 0);\n";
         } else if (m.param.type.primitive == TYPE_BYTES) {
             os << "    omni_buffer_write_bytes(req, " << m.param.name << ", " << m.param.name << "_len);\n";
         } else {
-            emitPrimitiveWrite(os, m.param.type.primitive, m.param.name, "req", "    ");
+            emitScalarWrite(os, m.param.type, m.param.name, "req", "    ");
         }
+        os << "    if (!omni_buffer_write_ok(req)) {\n";
+        os << "        omni_buffer_destroy(req);\n";
+        if (!m.return_type.isVoid()) os << "        omni_buffer_destroy(resp);\n";
+        os << (m.return_type.isVoid() ? "        return;\n" : "        return OMNI_ERR_SERIALIZE;\n");
+        os << "    }\n";
     }
 
     uint32_t idl_hash = computeMethodHash(m, ast, context);
@@ -813,7 +1122,7 @@ static void emitProxyMethodSource(std::ostream& os, const ServiceDef& svc, const
     // 反序列化结果
     if (!m.return_type.isVoid()) {
         os << "    if (ret == 0 && result) {\n";
-        if (m.return_type.isArray() || m.return_type.isCustom()) {
+        if (isCCompositeValueType(m.return_type)) {
             std::string rpfx = cDestroyPrefix(m.return_type, pkg);
             os << "        " << rpfx << "_init(result);\n";
             os << "        if (!" << rpfx << "_deserialize(result, resp)) { " << rpfx << "_destroy(result); ret = OMNI_ERR_DESERIALIZE; }\n";
@@ -824,7 +1133,7 @@ static void emitProxyMethodSource(std::ostream& os, const ServiceDef& svc, const
             os << "        *result = omni_buffer_read_bytes(resp, result_len);\n";
             os << "        if (!omni_buffer_read_ok(resp)) { if (*result) omni_free(*result); *result = NULL; if (result_len) *result_len = 0; ret = OMNI_ERR_DESERIALIZE; }\n";
         } else {
-            emitPrimitiveRead(os, m.return_type.primitive, "*result", "resp", "        ");
+            emitScalarRead(os, m.return_type, "*result", "resp", "        ");
             os << "        if (!omni_buffer_read_ok(resp)) { ret = OMNI_ERR_DESERIALIZE; }\n";
         }
         os << "    }\n";

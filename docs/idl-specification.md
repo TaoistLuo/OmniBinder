@@ -181,7 +181,7 @@ omni-idlc --lang=cpp --output=generated --no-import-generation \
 以下为保留关键字，不能用作标识符：
 
 ```
-package  import   struct  service  topic  publishes
+package  import   struct  enum    union   service  topic  publishes
 bool     int8     uint8   int16    uint16
 int32    uint32   int64   uint64
 float32  float64  string  bytes   void
@@ -241,6 +241,12 @@ struct Line {
 ```
 
 **限制**：不支持循环引用（结构体 A 包含 B，B 又包含 A）。
+
+### 4.4 枚举与 tagged union 类型
+
+`enum` 与 `union` 都是顶层值类型，可作为 struct/topic 字段、数组元素（含嵌套数组）、
+方法参数和返回值；union 的分支还可以直接是 struct/topic/enum/另一个 union。
+语法、生成 API、wire 格式与 JSON 约定见第 12 节。
 
 ## 5. 结构体定义（struct）
 
@@ -585,13 +591,16 @@ int demo_SensorService_proxy_subscribe_sensor_update(
 
 `omni-idlc` 和 `omni-cli --idl` 在解析后使用同一套语义校验。校验失败时不会生成代码；CLI 会在连接 ServiceManager 前退出。当前规则包括：
 
-- 同一包命名空间内的 struct、topic、service 声明名不能重复；每个文件最多一个 `package`，且必须位于 import 和声明之前
-- 使用 import 必须先声明 package，所有 import 必须位于类型/服务声明之前；自定义类型必须能解析且必须指向 struct，不能把 topic/service 当作值类型
+- 同一包命名空间内的 struct、enum、union、topic、service 声明名不能重复；每个文件最多一个 `package`，且必须位于 import 和声明之前
+- 使用 import 必须先声明 package，所有 import 必须位于类型/服务声明之前；struct/topic 字段、方法参数/返回值与数组元素的自定义类型必须解析为本包/导入闭包可见的 struct、enum 或 union（union 分支还允许 topic），不能把 service 当作值类型
 - `void` 只允许作为方法返回类型，不能用于字段、topic 字段、参数或数组元素
 - 同一 service 内方法名不能重复（不支持按参数类型重载），`publishes` 条目也不能重复
 - `publishes` 必须引用该 service 所在包中真实存在的 topic，不能引用 struct/service
-- 禁止按值 struct 环，包括跨包限定类型形成的环；`array<T>` 是容器边，不构成按值环
+- 禁止按值递归环（struct/topic/union 之间，包括跨包限定类型）；`array<T>` 是容器边，不构成按值环
 - 合法的前向 struct 依赖会在生成前按依赖顺序排列
+- enum 至少一个值，值名/数值唯一，值必须是合法且非关键字标识符；自动递增必须落在底层类型范围内；负数只允许有符号底层类型
+- union 必须显式绑定已存在的 enum，且该 enum 必须有值 0 成员；至少一个分支，分支名唯一；每个 tag 必须是绑定 enum 的成员名（数字字面量报错），tag 值非 0 且 union 内唯一
+- union 分支不能是 void 或 service；绑定 enum、分支类型和引用它们的同包/跨包声明都必须位于当前文件的 import 闭包内
 
 ## 9. ID 生成规则
 
@@ -638,6 +647,8 @@ uint32_t fnv1a_32(const char* str) {
 
 - 哈希按**字段类型和声明顺序**递归计算；字段/变量名不参与哈希。
 - 自定义类型按 `包名 + 类型名` 识别，并递归展开其全部字段类型。
+- enum 哈希只含 `包名.枚举名` 与底层整数类型，**不含值列表**；新增/删除枚举值（不改变底层类型）不改变既有 enum hash。
+- union 哈希含 `包名.union名`、绑定 enum 的 FQN 与底层类型、每个分支名/tag 成员名/tag 数值/分支类型签名及分支自定义类型递归哈希（按声明顺序）。
 - 跨包引用同样递归展开，因此任意深度嵌套类型的布局变化都会传播到包含它的方法/topic 哈希。
 - 递归类型使用已访问类型集合避免无限展开。
 - C++：话题常量 `<Topic>::TOPIC_IDL_HASH`；方法哈希由 `MethodInfo.idl_hash` 携带
@@ -811,3 +822,159 @@ target_link_libraries(my_service OmniBinder::omnibinder_static)
 1. 在构建时自动调用 `omni-idlc` 编译 `.bidl` 文件
 2. 将生成的源文件添加到目标的源文件列表
 3. 将生成的头文件目录添加到目标的 include 路径
+
+## 12. 枚举（enum）与 tagged union（union）
+
+### 12.1 enum 语法
+
+```idl
+enum Mode : uint8 {   // 底层类型可省略，默认 int32
+    OFFLINE = 0,
+    ONLINE,           // 自动 = 前一个值 + 1
+    FAULT = 5,
+}
+```
+
+- 底层类型只支持 `int8`、`uint8`、`int16`、`uint16`、`int32`、`uint32`，省略时为 `int32`。
+- 至少一个值；值名必须是合法且非语言关键字的标识符，且在本 enum 内唯一；数值在 enum 内唯一。
+- 显式值支持负整数字面量，但只有有符号底层类型允许负数；自动递增在底层类型范围内溢出时报错。
+- `enum` 是顶层类型；可选的结尾 `;` 可有可无。文件内/跨包/同包多文件可见性与 import 规则与 struct 相同。
+- wire 仅按底层整数宽度读写；反序列化不校验枚举值范围，未知数值按底层整数原样保留。
+- type hash 只包含 enum 身份（`package.name`）和底层类型，不包含值列表；新增值不会改变既有 hash。
+- C++ 生成 `enum class Mode : std::uint8_t { ... };`，位于 package namespace。
+- C 生成整数 scalar（不是 struct）：
+
+```c
+typedef uint8_t demo_Mode;
+enum {
+    DEMO_MODE_OFFLINE = 0,
+    DEMO_MODE_ONLINE = 1,
+    DEMO_MODE_FAULT = 5
+};
+```
+
+C 常量名派生规则：`<PKG>_<ENUM>_<VALUE>`，三段分别把原标识符中的非字母数字字符替换为 `_` 并全部转为 ASCII 大写，再用 `_` 连接。例如 package `demo`、enum `Mode`、值 `ONLINE` 得到 `DEMO_MODE_ONLINE`。C enum 为整数 typedef，字段访问不需要 `struct` 前缀，也不生成 init/destroy 函数。
+
+> C 标准要求 `enum` 枚举常量可表示为 `int`。当底层类型为 `uint32` 且值大于 `2147483647` 时，该值不放进 `enum`，而是生成底层类型正确的常量宏（如 `#define DEMO_E_MAX ((uint32_t)4294967295u)`）；其余可放入 `int` 的值仍生成 `enum { ... }` 常量。负的 `int32` 最小值仍直接生成 `-2147483648`。这样在 `-std=c99 -Wall -Wextra -pedantic -Werror` 下也无枚举范围告警，且 tag/switch/比较均保持 `uint32` 类型语义。
+
+### 12.2 enum 作为字段/数组/参数
+
+enum 可作 struct/topic 字段、`array<enum>` 元素（含嵌套数组）、方法参数和返回值。C++ 中 enum 按值传递，默认构造为 `static_cast<Enum>(0)`；C 中为整数标量。`array<enum>` 的 C 数组结构体元素是 enum typedef，序列化按底层整数宽度。
+
+### 12.3 union 语法与语义
+
+```idl
+enum PayloadTag : uint8 {
+    PAYLOAD_UNSET = 0,
+    PAYLOAD_CODE  = 1,
+    PAYLOAD_TEXT  = 2,
+    PAYLOAD_DATA  = 3,
+}
+union Payload : PayloadTag {
+    int32      code = PAYLOAD_CODE;
+    string     text = PAYLOAD_TEXT;
+    SensorData data = PAYLOAD_DATA;
+}
+```
+
+- 必须显式写 `union Name : EnumName { ... }`；绑定 enum 可以是同包或限定的 `pkg.Enum`。
+- 每个分支语法为 `<type> <branchName> = <ENUM_MEMBER>;`，tag 只能写枚举成员标识符；写数字字面量在解析阶段报错。
+- 至少一个分支，分支名唯一且不能是语言关键字或与生成的固定成员（`serialize`/`deserialize`/`clear`/`tag`/`Tag`、`is_*`/`set_*` 前缀、union 自身名字）冲突。
+- 绑定 enum 必须存在数值为 0 的成员（保留给 Unset）；0 值成员不能绑定到分支。每个分支 tag 必须是绑定 enum 的成员，tag 数值在 union 内唯一。
+- 分支类型支持所有值类型：整数/浮点/bool、enum、string、bytes、struct/topic、`array<T>`（含嵌套数组）、嵌套 union；禁止 void 和 service。
+- union 是完整值类型：可作 struct/topic 字段、方法参数/返回值、`array<union>` 元素、其他 union 分支。
+- 禁止按值递归包含环（struct/topic/union 之间，含跨包）；`array<T>` 不构成按值边。
+- 多文件同包与跨包 import 闭包/文件级可见性同时适用于绑定 enum 和分支类型引用。
+
+### 12.4 union wire 格式
+
+```text
+[tag 按绑定 enum 的底层整数宽度][active branch value 按普通字段编码]
+```
+
+- 默认构造/`init` 为 Unset（tag=0），Unset 序列化只写 tag=0，没有后续 payload。
+- 序列化 tag 未匹配任何分支（未知 tag 或非 0 但未绑定的 enum 成员）返回失败（C++ `false`；C `0` 并 `omni_buffer_mark_error(OMNI_ERR_SERIALIZE)`）。
+- 反序列化先清理目标；读到未知 tag 或分支反序列化失败时清理目标并返回失败（C++ `false`；C `0`）。不改变现有帧头/CRC/RPC 层。
+- 读取未知 tag 后目标为 Unset；未知 enum 数值在分支内部按底层宽度保留。
+
+### 12.5 生成的 C++ API
+
+绑定 enum 独立生成 `enum class PayloadTag : std::uint8_t`；union 类位于 package namespace 且提供 `using Tag = PayloadTag;`。C++11 实现使用 `std::aligned_storage` + placement new 手动管理当前活跃分支（不是所有分支成员并存的 union），成员名避开 C++ 关键字。公开接口：
+
+```cpp
+class Payload {
+public:
+    using Tag = PayloadTag;
+    Payload();                                  // Unset
+    Payload(const Payload&);
+    Payload(Payload&&) noexcept;
+    Payload& operator=(const Payload&);
+    Payload& operator=(Payload&&) noexcept;
+    ~Payload();
+    void clear();
+    Tag tag() const;
+
+    bool is_code() const noexcept;
+    int32_t& code();                            // 未激活时 clear + 默认构造并激活
+    const int32_t& code() const;                // 未激活返回静态默认值，不修改对象
+    void set_code(const int32_t& value);        // 先临时拷贝再清理旧分支并 move 激活（自别名安全）
+
+    // 每个分支同理生成 is_<name>/<name>()/set_<name>
+    bool serialize(omnibinder::Buffer& buf) const;
+    bool deserialize(omnibinder::Buffer& buf);
+};
+```
+
+- 拷贝/移动构造与赋值按当前 tag 复制/移动活跃分支；析构/`clear()` 只析构活跃分支并将 tag 置 0。
+- setter 自别名（如 `p.set_text(p.text())`）安全：先在栈上构造 `T tmp(value)`，再 `clear()` 并用 move 构造写入 storage。`serialize` 失败时恢复调用前的缓冲写游标（`setWritePosition(start)`），对象 tag 不变。
+- `std::vector<Payload>` 可默认构造/拷贝/移动，`array<union>` 直接生成 `std::vector<Payload>`；struct/union 递归字段使用 `.serialize/.deserialize`，enum 使用底层整数 `writeUint8/tryReadUint8` 等。
+- 方法参数/返回值、topic 字段中的 union 与普通 struct 一样生成；失败返回 `ERR_SERIALIZE` / `ERR_DESERIALIZE`。
+
+### 12.6 生成的 C API
+
+```c
+typedef uint8_t demo_PayloadTag;
+enum { DEMO_PAYLOADTAG_PAYLOAD_UNSET = 0, /* ... */ };
+
+typedef struct demo_Payload {
+    demo_PayloadTag tag;
+    union {
+        int32_t code;
+        char* text;
+        struct { uint8_t* data; uint32_t len; } blob;
+        struct demo_SensorData data;
+        demo_eudemo_Mode_array modes;
+    } value;
+} demo_Payload;
+```
+
+分支 C 成员：primitive/enum 直接字段；string `char*`；bytes `struct { uint8_t* data; uint32_t len; } <name>;`；struct/topic/union 对应生成类型（按值）；`array<T>` 对应生成的数组结构体类型。生成的函数（`<pkg>_<Union>` 前缀）：
+
+```c
+void demo_Payload_init(demo_Payload* self);                 // memset，tag=0
+void demo_Payload_destroy(demo_Payload* self);              // 按当前 tag 释放
+void demo_Payload_clear(demo_Payload* self);                // 按当前 tag 释放并将 tag 置 0
+int  demo_Payload_is_code(const demo_Payload* self);
+void demo_Payload_set_code(demo_Payload* self, int32_t value);
+void demo_Payload_set_text(demo_Payload* self, const char* value);
+void demo_Payload_set_blob(demo_Payload* self, const uint8_t* data, uint32_t len);
+void demo_Payload_set_modes(demo_Payload* self, const demo_eudemo_Mode_array* value);
+void demo_Payload_set_data(demo_Payload* self, const struct demo_SensorData* value);
+const char* demo_Payload_tag_name(const demo_Payload* self);
+int  demo_Payload_serialize(const demo_Payload* self, omni_buffer_t* buf);
+int  demo_Payload_deserialize(demo_Payload* self, omni_buffer_t* buf);
+```
+
+- setter 先在临时对象中完成深拷贝，再清理旧分支并接管新值；string 用 `omni_strdup`，bytes 用 `omni_malloc+memcpy`，struct/topic/union/array 通过 serialize+deserialize 做深拷贝；分配/拷贝失败时不清空旧分支（无旧分支则保持 Unset），且支持 `set_text(p.value.text)` 等自别名调用。
+- `destroy`/`clear`/反序列化失败按当前 tag 只销毁活跃分支；bytes 释放 `value.<name>.data`，array 调用对应 `*_destroy`，struct/topic/union 调用对应 `_destroy`。
+- `tag_name` 对绑定 enum 的已知值返回枚举成员名字符串（含 0 值 Unset 成员），未知 tag 返回 `"UNKNOWN"`。
+- C 生成的所有 `*_serialize`（struct/topic/union/array）统一返回 `int`（1 成功，0 失败），与 C++ 的 `bool serialize` 语义对应；`*_deserialize` 也返回 `int`（1/0）。C 代码生成不依赖 C++，使用 `<stdint.h>`/omnibinder C 运行时。
+- C 序列化函数在每一层检查嵌套 struct/topic/union/array 的返回值，并在结束前用 `omni_buffer_write_ok(buf)` 检查底层写入是否有效；union 每个分支写完后还检查 `omni_buffer_error(buf)`，使未知 tag、内嵌 union 失败和缓冲写入失败均传播为 0。生成代码的 setter、Stub/Proxy 参数与返回值、广播辅助函数都会检查这些返回值并返回 `OMNI_ERR_SERIALIZE` 或保持旧分支不变。成功路径不会清除缓冲中已有的错误状态，因此调用方应在新建/清空缓冲后序列化，或先处理已有错误。
+
+### 12.7 omni-cli JSON 与工具链支持
+
+- enum JSON：输入接受枚举成员名字符串或整数；整数必须落在底层类型范围内，未知数值允许保留。输出已知值用成员名字符串，未知数值输出数字。`call` 的顶层 enum 标量参数接受裸成员名（`ONLINE`）、JSON 字符串（`"ONLINE"`）或数字；`pre-code` 模板使用 enum 的第一个成员名（不加引号）。
+- union JSON：单键对象 `{ "<branch>": <value> }`；`{}` 表示 Unset（写 tag=0）。多键对象、未知分支、非对象输入报错。输出是单键对象；空 union 输出 `{}`；未知 tag 解码报错。
+- `pre-code` 对 union 参数生成 `{}`（Unset 模板）；嵌套在 struct/array 中时按同一规则生成。`array<enum>` 模板生成一个示例成员名，`array<union>` 生成 `[{}]`。
+- `type_resolver` 能解析 enum/union；`type_codec` 以及 `sub`/`watch` 中所有走 `type_codec` 的类型解析路径都使用同一套 enum/union JSON 往返逻辑。
+- 已知限制：`bytes` 在 JSON 调用模式下仍不支持（序列化/反序列化 bytes 会明确报错）；union 含 bytes 分支时该分支不能通过普通 JSON 往返，其余分支正常。JSON 数字在 CLI 内部以 double 表示，超过 2^53 的精度不在本工具保证范围（enum 底层仅到 uint32，不受影响）。

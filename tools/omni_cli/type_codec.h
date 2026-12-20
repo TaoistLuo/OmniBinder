@@ -88,6 +88,12 @@ private:
      * @return 结构体定义指针，未找到返回 NULL
      */
     const omnic::StructDef* findStruct(const std::string& name, const std::string& package);
+
+    /* @brief 查找枚举定义 */
+    const omnic::EnumDef* findEnum(const std::string& name, const std::string& package);
+
+    /* @brief 查找 union 定义 */
+    const omnic::UnionDef* findUnion(const std::string& name, const std::string& package);
     
     /* @brief 编码基础类型
      * @param[in] json JSON 输入
@@ -143,6 +149,15 @@ private:
      * @return 成功返回 true
      */
     bool decodeArray(omnibinder::Buffer& buf, const omnic::TypeRef& elementType,
+                     const std::string& package, simple_json::Value& json);
+
+    bool encodeEnum(const simple_json::Value& json, const omnic::EnumDef& enumDef,
+                    omnibinder::Buffer& buf);
+    bool decodeEnum(omnibinder::Buffer& buf, const omnic::EnumDef& enumDef,
+                    simple_json::Value& json);
+    bool encodeUnion(const simple_json::Value& json, const omnic::UnionDef& unionDef,
+                     const std::string& package, omnibinder::Buffer& buf);
+    bool decodeUnion(omnibinder::Buffer& buf, const omnic::UnionDef& unionDef,
                      const std::string& package, simple_json::Value& json);
 };
 

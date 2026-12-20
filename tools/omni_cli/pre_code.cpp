@@ -33,6 +33,32 @@ const omnic::StructDef* findStruct(const omnic::ParseContext& ctx,
     return NULL;
 }
 
+const omnic::EnumDef* findEnum(const omnic::ParseContext& ctx,
+                               const std::string& package,
+                               const std::string& name) {
+    std::map<std::string, omnic::AstFile>::const_iterator it =
+        ctx.loaded_packages.find(package);
+    if (it == ctx.loaded_packages.end()) return NULL;
+    const omnic::AstFile& ast = it->second;
+    for (size_t i = 0; i < ast.enums.size(); ++i) {
+        if (ast.enums[i].name == name) return &ast.enums[i];
+    }
+    return NULL;
+}
+
+const omnic::UnionDef* findUnion(const omnic::ParseContext& ctx,
+                                 const std::string& package,
+                                 const std::string& name) {
+    std::map<std::string, omnic::AstFile>::const_iterator it =
+        ctx.loaded_packages.find(package);
+    if (it == ctx.loaded_packages.end()) return NULL;
+    const omnic::AstFile& ast = it->second;
+    for (size_t i = 0; i < ast.unions.size(); ++i) {
+        if (ast.unions[i].name == name) return &ast.unions[i];
+    }
+    return NULL;
+}
+
 bool buildValueTemplate(const omnic::ParseContext& ctx,
                         const std::string& package,
                         const omnic::TypeRef& type,
@@ -90,6 +116,20 @@ bool buildValueTemplate(const omnic::ParseContext& ctx,
         const std::string struct_package = type.package_name.empty()
             ? package : type.package_name;
         const std::string qualified = struct_package + "." + type.custom_name;
+        const omnic::EnumDef* enumDef = findEnum(ctx, struct_package, type.custom_name);
+        if (enumDef) {
+            if (enumDef->values.empty()) {
+                error = "enum '" + qualified + "' has no values";
+                return false;
+            }
+            out = simple_json::Value(enumDef->values[0].name);
+            return true;
+        }
+        const omnic::UnionDef* unionDef = findUnion(ctx, struct_package, type.custom_name);
+        if (unionDef) {
+            out.setObject();
+            return true;
+        }
         if (active_structs.find(qualified) != active_structs.end()) {
             error = "recursive struct '" + qualified +
                     "' cannot be expanded into a finite template";
@@ -144,6 +184,17 @@ bool buildMethodParamTemplate(const omnic::ParseContext& ctx,
     }
 
     // 标量：沿用 call 命令的 JSON 模式输入约定（标量传裸值，不包 JSON 引号）。
+    if (type.primitive == omnic::TYPE_CUSTOM && type.custom_kind == omnic::CUSTOM_ENUM) {
+        const std::string enum_package = type.package_name.empty()
+            ? package : type.package_name;
+        const omnic::EnumDef* enumDef = findEnum(ctx, enum_package, type.custom_name);
+        if (!enumDef || enumDef->values.empty()) {
+            error = "enum '" + type.custom_name + "' not found or has no values";
+            return false;
+        }
+        arg_out = enumDef->values[0].name;
+        return true;
+    }
     if (isScalarCliType(type)) {
         switch (type.primitive) {
         case omnic::TYPE_BOOL:

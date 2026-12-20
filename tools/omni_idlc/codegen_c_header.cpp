@@ -21,7 +21,7 @@ static void emitArrayTypeDeclaration(std::ostream& os, const TypeRef& type,
     os << "} " << type_name << ";\n\n";
     os << "void " << type_name << "_init(" << type_name << "* self);\n";
     os << "void " << type_name << "_destroy(" << type_name << "* self);\n";
-    os << "void " << type_name << "_serialize(const " << type_name << "* self, omni_buffer_t* buf);\n";
+    os << "int " << type_name << "_serialize(const " << type_name << "* self, omni_buffer_t* buf);\n";
     os << "int " << type_name << "_deserialize(" << type_name << "* self, omni_buffer_t* buf);\n\n";
 }
 
@@ -58,6 +58,31 @@ static void emitStubHandlerParams(std::ostream& os, const MethodDef& m, const st
     }
     if (has_args) os << ", ";
     os << "void* user_data";
+}
+
+static std::string cEnumUnderlyingType(PrimitiveType p) {
+    switch (p) {
+    case TYPE_INT8:   return "int8_t";
+    case TYPE_UINT8:  return "uint8_t";
+    case TYPE_INT16:  return "int16_t";
+    case TYPE_UINT16: return "uint16_t";
+    case TYPE_INT32:  return "int32_t";
+    case TYPE_UINT32: return "uint32_t";
+    default:          return "int32_t";
+    }
+}
+
+static bool cUnionBranchIsBytes(const TypeRef& type) {
+    return type.primitive == TYPE_BYTES;
+}
+
+static std::string cUnionSetterParams(const UnionBranchDef& branch, const std::string& pkg) {
+    if (branch.type.primitive == TYPE_STRING) return "const char* value";
+    if (branch.type.primitive == TYPE_BYTES) return "const uint8_t* data, uint32_t len";
+    if (isCompositePointerType(branch.type)) {
+        return "const " + cDeclaredTypeName(branch.type, pkg) + "* value";
+    }
+    return cDeclaredTypeName(branch.type, pkg) + " value";
 }
 
 bool CCodeGen::generate(const AstFile& ast, const std::string& output_dir,
@@ -109,25 +134,36 @@ void CCodeGen::generateHeader(const AstFile& ast, std::ostream& os, const std::s
     for (size_t i = 0; i < ast.topics.size(); ++i) {
         os << "struct " << pkg_ << "_" << ast.topics[i].name << ";\n";
     }
-    if (!ast.structs.empty() || !ast.topics.empty()) {
+    for (size_t i = 0; i < ast.unions.size(); ++i) {
+        os << "struct " << pkg_ << "_" << ast.unions[i].name << ";\n";
+    }
+    if (!ast.structs.empty() || !ast.topics.empty() || !ast.unions.empty()) {
         os << "\n";
+    }
+
+    // 枚举先于数组/结构体/union 定义（枚举是标量 typedef，可直接作为成员）
+    for (size_t i = 0; i < ast.enums.size(); ++i) {
+        genEnum(ast.enums[i], os);
     }
 
     for (size_t i = 0; i < array_types.size(); ++i) {
         emitArrayTypeDeclaration(os, array_types[i], pkg_);
     }
 
-    // 结构体
-    for (size_t i = 0; i < ast.structs.size(); ++i) {
-        genStruct(ast.structs[i], os);
-    }
-
-    // 话题
-    for (size_t i = 0; i < ast.topics.size(); ++i) {
-        genTopic(ast.topics[i], os);
-        uint32_t topic_idl_hash = computeTopicHash(ast.topics[i], ast, *context_);
-        os << "#define " << pkg_ << "_" << ast.topics[i].name << "_TOPIC_IDL_HASH"
-           << " 0x" << std::hex << topic_idl_hash << std::dec << "u\n\n";
+    // struct / topic / union 按值依赖拓扑序定义
+    std::vector<ValueTypeOrderEntry> ordered = orderedValueTypes(ast);
+    for (size_t i = 0; i < ordered.size(); ++i) {
+        const ValueTypeOrderEntry& entry = ordered[i];
+        if (entry.kind == VALUE_TYPE_STRUCT) {
+            genStruct(ast.structs[entry.index], os);
+        } else if (entry.kind == VALUE_TYPE_TOPIC) {
+            genTopic(ast.topics[entry.index], os);
+            uint32_t topic_idl_hash = computeTopicHash(ast.topics[entry.index], ast, *context_);
+            os << "#define " << pkg_ << "_" << ast.topics[entry.index].name << "_TOPIC_IDL_HASH"
+               << " 0x" << std::hex << topic_idl_hash << std::dec << "u\n\n";
+        } else {
+            genUnion(ast.unions[entry.index], ast, os);
+        }
     }
 
     // 服务
@@ -153,13 +189,95 @@ void CCodeGen::emitStructTypedef(const std::string& type_name,
     os << "} " << type_name << ";\n\n";
 }
 
+void CCodeGen::genEnum(const EnumDef& e, std::ostream& os) {
+    os << "typedef " << cEnumUnderlyingType(e.underlying) << " " << pkg_ << "_"
+       << e.name << ";\n";
+    bool any_enumerator = false;
+    for (size_t i = 0; i < e.values.size(); ++i) {
+        // ISO C enumerators must be representable as int. Values outside that
+        // range (uint32 > INT_MAX) are emitted below as typed macro constants.
+        if (e.values[i].value >= -2147483648LL && e.values[i].value <= 2147483647LL) {
+            any_enumerator = true;
+            break;
+        }
+    }
+    if (any_enumerator) {
+        os << "enum {\n";
+        bool first = true;
+        for (size_t i = 0; i < e.values.size(); ++i) {
+            if (e.values[i].value < -2147483648LL || e.values[i].value > 2147483647LL) {
+                continue;
+            }
+            if (!first) os << ",\n";
+            os << "    " << cEnumConstantName(pkg_, e.name, e.values[i].name)
+               << " = " << e.values[i].value;
+            first = false;
+        }
+        os << "\n};\n";
+    }
+    for (size_t i = 0; i < e.values.size(); ++i) {
+        if (e.values[i].value >= -2147483648LL && e.values[i].value <= 2147483647LL) {
+            continue;
+        }
+        os << "#define " << cEnumConstantName(pkg_, e.name, e.values[i].name)
+           << " ((" << cEnumUnderlyingType(e.underlying) << ")"
+           << e.values[i].value << "u)\n";
+    }
+    os << "\n";
+}
+
+void CCodeGen::genUnion(const UnionDef& u, const AstFile& ast, std::ostream& os) {
+    const std::string tname = pkg_ + "_" + u.name;
+    const std::string tag_type = cTypeName(u.tag_enum, pkg_);
+
+    os << "typedef struct " << tname << " {\n";
+    os << "    " << tag_type << " tag;\n";
+    os << "    union {\n";
+    for (size_t i = 0; i < u.branches.size(); ++i) {
+        const UnionBranchDef& branch = u.branches[i];
+        if (cUnionBranchIsBytes(branch.type)) {
+            os << "        struct { uint8_t* data; uint32_t len; } " << branch.name << ";\n";
+        } else {
+            os << "        " << cDeclaredTypeName(branch.type, pkg_) << " "
+               << branch.name << ";\n";
+        }
+    }
+    os << "    } value;\n";
+    os << "} " << tname << ";\n\n";
+
+    os << "void " << tname << "_init(" << tname << "* self);\n";
+    os << "void " << tname << "_destroy(" << tname << "* self);\n";
+    os << "void " << tname << "_clear(" << tname << "* self);\n";
+    for (size_t i = 0; i < u.branches.size(); ++i) {
+        const UnionBranchDef& branch = u.branches[i];
+        os << "int " << tname << "_is_" << branch.name << "(const " << tname
+           << "* self);\n";
+        os << "void " << tname << "_set_" << branch.name << "(" << tname
+           << "* self, " << cUnionSetterParams(branch, pkg_) << ");\n";
+    }
+    os << "const char* " << tname << "_tag_name(const " << tname << "* self);\n";
+    os << "int " << tname << "_serialize(const " << tname
+       << "* self, omni_buffer_t* buf);\n";
+    os << "int " << tname << "_deserialize(" << tname
+       << "* self, omni_buffer_t* buf);\n\n";
+
+    // 绑定 enum 的值名表，供 tag_name 使用
+    const std::string enum_package = u.tag_enum.package_name.empty()
+        ? pkg_ : u.tag_enum.package_name;
+    const EnumDef* bound_enum = findEnumDef(ast, *context_, enum_package,
+                                            u.tag_enum.custom_name);
+    if (bound_enum) {
+        (void)bound_enum;
+    }
+}
+
 void CCodeGen::genStruct(const StructDef& s, std::ostream& os) {
     std::string tname = pkg_ + "_" + s.name;
     emitStructTypedef(tname, s.fields, os);
 
     os << "void " << tname << "_init(" << tname << "* self);\n";
     os << "void " << tname << "_destroy(" << tname << "* self);\n";
-    os << "void " << tname << "_serialize(const " << tname << "* self, omni_buffer_t* buf);\n";
+    os << "int " << tname << "_serialize(const " << tname << "* self, omni_buffer_t* buf);\n";
     os << "int " << tname << "_deserialize(" << tname << "* self, omni_buffer_t* buf);\n\n";
 }
 
@@ -172,7 +290,7 @@ void CCodeGen::genTopic(const TopicDef& t, std::ostream& os) {
 
     os << "void " << tname << "_init(" << tname << "* self);\n";
     os << "void " << tname << "_destroy(" << tname << "* self);\n";
-    os << "void " << tname << "_serialize(const " << tname << "* self, omni_buffer_t* buf);\n";
+    os << "int " << tname << "_serialize(const " << tname << "* self, omni_buffer_t* buf);\n";
     os << "int " << tname << "_deserialize(" << tname << "* self, omni_buffer_t* buf);\n\n";
 }
 

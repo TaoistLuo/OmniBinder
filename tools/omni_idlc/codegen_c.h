@@ -49,7 +49,10 @@ private:
     void generateSource(const AstFile& ast, std::ostream& os, const std::string& filename);
 
     void genStruct(const StructDef& s, std::ostream& os);
+    void genEnum(const EnumDef& e, std::ostream& os);
+    void genUnion(const UnionDef& u, const AstFile& ast, std::ostream& os);
     void genTopic(const TopicDef& t, std::ostream& os);
+    void genUnionSource(const UnionDef& u, const AstFile& ast, std::ostream& os);
 
     void emitStructTypedef(const std::string& type_name, const std::vector<FieldDef>& fields,
                            std::ostream& os);

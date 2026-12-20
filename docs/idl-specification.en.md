@@ -162,7 +162,7 @@ Using a same-package type without importing its defining file is a compile error
 Reserved keywords:
 
 ```text
-package  import   struct  service  topic  publishes
+package  import   struct  enum    union   service  topic  publishes
 bool     int8     uint8   int16    uint16
 int32    uint32   int64   uint64
 float32  float64  string  bytes   void
@@ -212,6 +212,13 @@ struct Example {
 Structs defined in the same package can be used as field types.
 
 Circular references are not supported.
+
+### 4.4 Enum and tagged-union types
+
+`enum` and `union` are top-level value types. They can be struct/topic fields, array
+elements (including nested arrays), method parameters and return values. A union branch
+may also directly hold a struct/topic/enum or another union. See section 12 for syntax,
+generated APIs, wire format and JSON conventions.
 
 ---
 
@@ -518,13 +525,16 @@ C handler typedefs are `void`-returning with out parameters (`<pkg>_<Service>_<s
 
 `omni-idlc` and `omni-cli --idl` run the same semantic validator after parsing. Validation errors prevent generation, and the CLI exits before connecting to ServiceManager. Current rules include:
 
-- struct, topic, and service declaration names cannot collide in one package namespace; a file has at most one `package`, before imports and declarations
-- imports require a package and must precede declarations; every custom value type must resolve to a struct, not a topic or service
+- struct, enum, union, topic, and service declaration names cannot collide in one package namespace; a file has at most one `package`, before imports and declarations
+- imports require a package and must precede declarations; custom value types in fields, parameters/returns and arrays must resolve to a visible struct, enum, or union (union branches may also use a topic), never a service
 - `void` is allowed only as a method return type, never as a field, topic field, parameter, or array element
 - method names and `publishes` entries cannot repeat within a service; method overloading by parameter type is not supported
 - `publishes` must name an existing topic in the service's package, not a struct or service
-- by-value struct cycles are rejected, including qualified cross-package cycles; `array<T>` is a container edge and does not itself form a by-value cycle
+- by-value cycles among struct/topic/union are rejected, including qualified cross-package cycles; `array<T>` is a container edge and does not itself form a by-value cycle
 - valid forward struct dependencies are ordered before code generation
+- enums need at least one value, unique value names/numbers, and valid non-keyword identifiers; auto-increment must stay in the underlying range; negative values require a signed underlying type
+- a union must explicitly bind an existing enum with a value-0 member; it needs at least one uniquely named branch; each tag must be an enum member identifier (numeric tags are rejected), non-zero, and unique in the union
+- union branches cannot be void or a service; the bound enum, branch types and every referenced same-package/cross-package declaration must be inside the file's import closure
 
 ## 9. ID generation rules
 
@@ -571,6 +581,8 @@ Besides the runtime IDs above, generated code computes an IDL hash for every met
 
 - The hash is recursive over **field types and declaration order**; field/variable names do not participate.
 - Custom types are identified by `package + type name` and all their field types are expanded recursively.
+- An enum hash contains only `package.enum` plus the underlying integer type, never the value list; adding/removing values (with the same underlying type) leaves the hash unchanged.
+- A union hash contains `package.union`, the bound enum FQN and underlying type, and each branch name, tag member name, tag numeric value, branch type signature, and recursive custom-type hash in declaration order.
 - Imported package types are expanded too, so layout changes at any nesting depth propagate to every containing method/topic hash.
 - Recursive types use a visited-type set to avoid infinite expansion.
 - C++: the `<Topic>::TOPIC_IDL_HASH` constant; method hashes are carried in `MethodInfo.idl_hash`
@@ -733,3 +745,159 @@ The `omnic_generate` helper will:
 - [Top-level README](../README.en.md)
 - [Examples Guide](examples.en.md)
 - [omni-cli Usage Guide](omni-tool-usage.en.md)
+
+## 12. Enums and tagged unions
+
+### 12.1 Enum syntax
+
+```idl
+enum Mode : uint8 {   // underlying type may be omitted; default int32
+    OFFLINE = 0,
+    ONLINE,           // auto = previous value + 1
+    FAULT = 5,
+}
+```
+
+- Underlying types: `int8`, `uint8`, `int16`, `uint16`, `int32`, `uint32`; omitted means `int32`.
+- At least one value; value names are valid non-keyword identifiers unique within the enum; numeric values are unique.
+- Explicit values may be negative only with a signed underlying type; auto-increment overflow beyond the underlying range is an error.
+- `enum` is a top-level type; a trailing `;` is optional. Visibility/import rules (same file, cross-package, multi-file same package) match struct.
+- Wire format is exactly the underlying integer width; deserialization preserves unknown numeric values without range checking.
+- Type hash contains only enum identity (`package.name`) and the underlying type, never the value list; adding values does not change existing hashes.
+- C++ generates `enum class Mode : std::uint8_t { ... };` in the package namespace.
+- C generates an integer scalar (not a struct):
+
+```c
+typedef uint8_t demo_Mode;
+enum {
+    DEMO_MODE_OFFLINE = 0,
+    DEMO_MODE_ONLINE = 1,
+    DEMO_MODE_FAULT = 5
+};
+```
+
+C constant naming rule: `<PKG>_<ENUM>_<VALUE>`; replace non-alphabetic/non-digit characters in each component with `_`, uppercase all ASCII letters, and join with `_` (example: package `demo`, enum `Mode`, value `ONLINE` -> `DEMO_MODE_ONLINE`). C enums are integer typedefs: no `struct` prefix for fields and no init/destroy functions.
+
+> ISO C requires enum constants to be representable as `int`. For `uint32` values above `2147483647`, the value is emitted as an underlying-typed constant macro (for example `#define DEMO_E_MAX ((uint32_t)4294967295u)`) and omitted from the `enum` block; values that fit `int` remain `enum { ... }` constants. Negative `int32` minimum values still emit `-2147483648`. This is clean under `-std=c99 -Wall -Wextra -pedantic -Werror` and preserves `uint32` tag/switch/comparison semantics.
+
+### 12.2 Enum usage
+
+An enum works as a struct/topic field, `array<enum>` element (including nested arrays), method parameter and return type. C++ passes enum by value and default-initializes fields to `static_cast<Enum>(0)`; C treats it as an integer scalar. C array element types are the enum typedef and serialize using the underlying width.
+
+### 12.3 Union syntax and semantics
+
+```idl
+enum PayloadTag : uint8 {
+    PAYLOAD_UNSET = 0,
+    PAYLOAD_CODE  = 1,
+    PAYLOAD_TEXT  = 2,
+    PAYLOAD_DATA  = 3,
+}
+union Payload : PayloadTag {
+    int32      code = PAYLOAD_CODE;
+    string     text = PAYLOAD_TEXT;
+    SensorData data = PAYLOAD_DATA;
+}
+```
+
+- Explicit `union Name : EnumName { ... }` is required; the bound enum may be same-package or qualified (`pkg.Enum`).
+- Each branch is `<type> <branchName> = <ENUM_MEMBER>;`; the tag must be an enum member identifier (numeric literals are rejected at parse time).
+- At least one branch; branch names are unique, non-keyword, and cannot collide with generated fixed members (`serialize`/`deserialize`/`clear`/`tag`/`Tag`, `is_*`/`set_*` prefixes, or the union name itself).
+- The bound enum must have a member with value 0 (reserved for Unset); that 0 member cannot be bound to a branch. Every tag must be a member of the bound enum and tag numbers must be unique within the union.
+- Branch types may be any value type: integer/float/bool, enum, string, bytes, struct/topic, `array<T>` (nested allowed), or another union; void and service are rejected.
+- A union is a complete value type: usable as a struct/topic field, method parameter/return, `array<union>` element, or another union branch.
+- By-value recursive cycles (struct/topic/union, including cross-package) are rejected; `array<T>` is not a by-value edge.
+- Multi-file same-package and cross-package import-closure/file-level visibility checks apply to both the bound enum and branch type references.
+
+### 12.4 Union wire format
+
+```text
+[tag in bound enum's underlying integer width][active branch value encoded as a normal field]
+```
+
+- Default construction/`init` is Unset (tag=0); Unset serialization writes only tag=0 and no payload.
+- Serializing a tag that matches no branch fails (C++ `false`; C `0` with `omni_buffer_mark_error(OMNI_ERR_SERIALIZE)`).
+- Deserialization clears the target first; on an unknown tag or branch deserialization failure it clears the target and returns failure (C++ `false`; C `0`). Existing frame headers/CRC/RPC layers are unchanged.
+- After an unknown tag the target is Unset; unknown enum values inside branches are preserved at the underlying width.
+
+### 12.5 Generated C++ API
+
+The bound enum is emitted as its own `enum class PayloadTag : std::uint8_t`; the union class lives in the package namespace and provides `using Tag = PayloadTag;`. C++11 uses `std::aligned_storage` plus placement new with manual lifetime for the active branch (not a naive union with all members present). Public API:
+
+```cpp
+class Payload {
+public:
+    using Tag = PayloadTag;
+    Payload();                                  // Unset
+    Payload(const Payload&);
+    Payload(Payload&&) noexcept;
+    Payload& operator=(const Payload&);
+    Payload& operator=(Payload&&) noexcept;
+    ~Payload();
+    void clear();
+    Tag tag() const;
+
+    bool is_code() const noexcept;
+    int32_t& code();                            // clears and default-constructs branch if inactive
+    const int32_t& code() const;                // inactive: static default, object unchanged
+    void set_code(const int32_t& value);        // temp-copies, clears old branch, move-activates (self-alias safe)
+
+    // Every branch gets is_<name>/<name>()/set_<name>
+    bool serialize(omnibinder::Buffer& buf) const;
+    bool deserialize(omnibinder::Buffer& buf);
+};
+```
+
+- Copy/move construction and assignment copy/move the active branch; destructor/`clear()` destroys only the active branch and resets the tag to 0.
+- Setters are self-alias safe (`p.set_text(p.text())`): they construct `T tmp(value)` on the stack, then `clear()` and move-construct into storage. If `serialize` fails it restores the original buffer write cursor (`setWritePosition(start)`) and leaves the object tag unchanged.
+- `std::vector<Payload>` is default-constructible/copyable/movable; `array<union>` generates `std::vector<Payload>`. Struct/union recursion uses `.serialize/.deserialize`; enums use underlying integer `writeUint8/tryReadUint8`, etc.
+- Union parameters/returns and topic fields work like ordinary structs; failures propagate as `ERR_SERIALIZE` / `ERR_DESERIALIZE`.
+
+### 12.6 Generated C API
+
+```c
+typedef uint8_t demo_PayloadTag;
+enum { DEMO_PAYLOADTAG_PAYLOAD_UNSET = 0, /* ... */ };
+
+typedef struct demo_Payload {
+    demo_PayloadTag tag;
+    union {
+        int32_t code;
+        char* text;
+        struct { uint8_t* data; uint32_t len; } blob;
+        struct demo_SensorData data;
+        demo_eudemo_Mode_array modes;
+    } value;
+} demo_Payload;
+```
+
+Branch member representation: primitives/enums are direct fields; string is `char*`; bytes is `struct { uint8_t* data; uint32_t len; } <name>;`; struct/topic/union is the generated type (by value); `array<T>` is the generated array struct type. Generated functions (`<pkg>_<Union>` prefix):
+
+```c
+void demo_Payload_init(demo_Payload* self);                 // memset, tag=0
+void demo_Payload_destroy(demo_Payload* self);              // release based on current tag
+void demo_Payload_clear(demo_Payload* self);                // release active branch, tag=0
+int  demo_Payload_is_code(const demo_Payload* self);
+void demo_Payload_set_code(demo_Payload* self, int32_t value);
+void demo_Payload_set_text(demo_Payload* self, const char* value);
+void demo_Payload_set_blob(demo_Payload* self, const uint8_t* data, uint32_t len);
+void demo_Payload_set_modes(demo_Payload* self, const demo_eudemo_Mode_array* value);
+void demo_Payload_set_data(demo_Payload* self, const struct demo_SensorData* value);
+const char* demo_Payload_tag_name(const demo_Payload* self);
+int  demo_Payload_serialize(const demo_Payload* self, omni_buffer_t* buf);
+int  demo_Payload_deserialize(demo_Payload* self, omni_buffer_t* buf);
+```
+
+- Setters deep-copy into a temporary before clearing the old branch and taking ownership; string uses `omni_strdup`, bytes uses `omni_malloc+memcpy`, struct/topic/union/array deep-copy via serialize+deserialize. Allocation/copy failure keeps the old branch intact (or leaves the union Unset when there was none), and calls such as `set_text(p.value.text)` are self-alias safe.
+- `destroy`/`clear`/failed deserialize frees only the active branch based on the current tag: bytes frees `value.<name>.data`, arrays call `*_destroy`, struct/topic/union call `_destroy`.
+- `tag_name` returns the enum member name for every known bound-enum value (including the value-0 Unset member); unknown tags return `"UNKNOWN"`.
+- All generated C `*_serialize` functions (struct/topic/union/array) return `int` (1 success, 0 failure), matching the C++ `bool serialize` contract; `*_deserialize` also returns `int` (1/0). C generation remains C-only and depends only on `<stdint.h>`/the omnibinder C runtime.
+- C serializers propagate nested struct/topic/union/array return values and check `omni_buffer_write_ok(buf)` before returning success; union branches additionally check `omni_buffer_error(buf)`, so unknown tags, nested union failures, and buffer write failures all propagate as 0. Generated setters, Stub/Proxy parameter/return paths, and broadcast helpers check these returns and return `OMNI_ERR_SERIALIZE` or keep the previous branch unchanged. A successful path does not clear an existing buffer error, so callers should serialize into a fresh/cleared buffer or handle prior errors first.
+
+### 12.7 omni-cli JSON and tooling support
+
+- Enum JSON input accepts a member-name string or an integer; integers must fit the underlying type and unknown numeric values are preserved. Output uses the member-name string for known values and a number for unknown values. Top-level enum `call` scalar parameters accept a bare member name (`ONLINE`), JSON string (`"ONLINE"`), or number; `pre-code` templates use the enum's first member name without quotes.
+- Union JSON is a single-key object `{ "<branch>": <value> }`; `{}` means Unset (writes tag=0). Multi-key objects, unknown branches, and non-object input are errors. Output is a single-key object; an empty union outputs `{}`; unknown tags fail to decode.
+- `pre-code` emits `{}` (Unset template) for a union parameter, applying the same rule inside structs/arrays. `array<enum>` templates emit one sample member name; `array<union>` emits `[{}]`.
+- `type_resolver` resolves enums/unions; `type_codec` and every `sub`/`watch` path that uses `type_codec` share the same enum/union JSON roundtrip logic.
+- Known limitation: `bytes` is still unsupported in JSON call mode (encoding/decoding bytes reports an explicit error); a union branch of type bytes cannot roundtrip through ordinary JSON while other branches work. JSON numbers are represented as double inside the CLI, so precision above 2^53 is not guaranteed (enum underlying types are at most uint32 and are unaffected).

@@ -63,6 +63,12 @@ std::string cToSnakeCase(const std::string& name);
  */
 std::string cDeclaredTypeName(const TypeRef& type, const std::string& pkg);
 
+/* @brief 是否为 C 枚举类型（typedef 标量，不是 struct） */
+bool isCEnumType(const TypeRef& type);
+
+/* @brief 是否为需要 init/destroy 的 C 复合值类型（struct/topic/union/array） */
+bool isCCompositeValueType(const TypeRef& type);
+
 /* @brief 递归收集 AST 中所有数组类型
  * @param[in] ast 待遍历的 AST
  * @param[in] pkg 包名

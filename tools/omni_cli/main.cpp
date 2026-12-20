@@ -694,6 +694,26 @@ static int cmdCall(omnibinder::OmniRuntime& runtime, const char* service_name,
                     fprintf(stderr, "Error: JSON parse failed: %s\n", e.what());
                     return 1;
                 }
+            } else if (paramType.primitive == omnic::TYPE_CUSTOM &&
+                       paramType.custom_kind == omnic::CUSTOM_ENUM) {
+                simple_json::Value enumInput;
+                const char first = params[0];
+                if (first == '"' || first == '-' || (first >= '0' && first <= '9')) {
+                    try {
+                        enumInput = simple_json::parse(params);
+                    } catch (const std::exception& e) {
+                        fprintf(stderr, "Error: Failed to parse enum parameter '%s': %s\n",
+                                params, e.what());
+                        return 1;
+                    }
+                } else {
+                    enumInput = simple_json::Value(std::string(params));
+                }
+                if (!codec.encodeToBuffer(enumInput, paramType, g_idl_package, request)) {
+                    fprintf(stderr, "Error: Failed to encode enum parameter '%s' for type '%s'\n",
+                            params, param_type_name.c_str());
+                    return 1;
+                }
             } else if (omni_cli::isScalarCliType(paramType)) {
                 simple_json::Value scalarInput;
                 if (!omni_cli::parseScalarCliValue(params, paramType, scalarInput)) {

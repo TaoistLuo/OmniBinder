@@ -250,6 +250,10 @@ target_include_directories(test_idl_compiler PRIVATE
     ${CMAKE_SOURCE_DIR}/include
 )
 target_link_libraries(test_idl_compiler PRIVATE gtest gtest_main)
+target_compile_definitions(test_idl_compiler PRIVATE
+    OMNI_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    OMNI_TEST_CC="${CMAKE_C_COMPILER}"
+)
 if(TARGET omni-idlc)
     target_compile_definitions(test_idl_compiler PRIVATE
         OMNI_IDLC_PATH="$<TARGET_FILE:omni-idlc>"
@@ -303,6 +307,16 @@ target_include_directories(test_omni_cli_pre_code PRIVATE
 )
 target_link_libraries(test_omni_cli_pre_code PRIVATE gtest gtest_main)
 add_test(NAME test_omni_cli_pre_code COMMAND test_omni_cli_pre_code)
+
+add_executable(test_idl_enum_union test_idl_enum_union.cpp)
+target_link_libraries(test_idl_enum_union PRIVATE omnibinder_static gtest gtest_main)
+omnic_generate(
+    TARGET test_idl_enum_union
+    LANGUAGE all
+    FILES ${CMAKE_CURRENT_SOURCE_DIR}/enum_union.bidl
+    OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/enum_union_generated
+)
+add_test(NAME test_idl_enum_union COMMAND test_idl_enum_union WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 
 add_executable(test_idl_mismatch test_idl_mismatch.cpp)
 target_link_libraries(test_idl_mismatch PRIVATE omnibinder_static gtest gtest_main)

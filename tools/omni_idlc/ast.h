@@ -48,6 +48,15 @@ enum PrimitiveType {
     TYPE_VOID, TYPE_CUSTOM, TYPE_ARRAY
 };
 
+// 自定义类型实际种类（由 semantic validator 解析后填入 TypeRef）
+enum CustomTypeKind {
+    CUSTOM_UNKNOWN = 0,
+    CUSTOM_STRUCT,
+    CUSTOM_TOPIC,
+    CUSTOM_ENUM,
+    CUSTOM_UNION
+};
+
 /**
  * @brief 类型引用
  */
@@ -56,8 +65,14 @@ struct TypeRef {
     std::string   custom_name;   // TYPE_CUSTOM 时使用
     std::string   package_name;  // 跨包引用时使用（如 common.Point 中的 "common"）
     TypeRef*      element_type;  // TYPE_ARRAY 时使用
+
+    // 语义校验阶段解析的缓存，便于代码生成/CLI 直接判断自定义类型种类；
+    // 未校验的 AST 保持 CUSTOM_UNKNOWN，旧版 struct 生成行为不受影响。
+    CustomTypeKind custom_kind;
+    PrimitiveType  enum_underlying; // TYPE_CUSTOM 且 custom_kind==CUSTOM_ENUM 时有效
     
-    TypeRef() : primitive(TYPE_VOID), element_type(NULL) {}
+    TypeRef() : primitive(TYPE_VOID), element_type(NULL)
+              , custom_kind(CUSTOM_UNKNOWN), enum_underlying(TYPE_INT32) {}
     ~TypeRef() { delete element_type; }
     
     /* @brief 拷贝构造函数
@@ -69,6 +84,8 @@ struct TypeRef {
         , custom_name(other.custom_name)
         , package_name(other.package_name)
         , element_type(other.element_type ? new TypeRef(*other.element_type) : NULL)
+        , custom_kind(other.custom_kind)
+        , enum_underlying(other.enum_underlying)
     {}
     
     /* @brief 赋值运算符
@@ -81,6 +98,8 @@ struct TypeRef {
             primitive = other.primitive;
             custom_name = other.custom_name;
             package_name = other.package_name;
+            custom_kind = other.custom_kind;
+            enum_underlying = other.enum_underlying;
             delete element_type;
             element_type = other.element_type ? new TypeRef(*other.element_type) : NULL;
         }
@@ -106,6 +125,46 @@ struct FieldDef {
 struct StructDef {
     std::string name;
     std::vector<FieldDef> fields;
+};
+
+/**
+ * @brief 枚举值定义
+ */
+struct EnumValueDef {
+    std::string name;
+    int64_t     value;
+};
+
+/**
+ * @brief 枚举定义（顶层类型）
+ */
+struct EnumDef {
+    std::string name;
+    PrimitiveType underlying;   // int8/uint8/int16/uint16/int32/uint32，默认 int32
+    std::vector<EnumValueDef> values;
+
+    EnumDef() : underlying(TYPE_INT32) {}
+};
+
+/**
+ * @brief tagged union 分支定义
+ */
+struct UnionBranchDef {
+    TypeRef     type;
+    std::string name;
+    std::string tag_member; // 绑定 enum 的成员名
+    int64_t     tag_value;  // 校验阶段由 tag_member 解析
+
+    UnionBranchDef() : tag_value(0) {}
+};
+
+/**
+ * @brief tagged union 定义（顶层类型）
+ */
+struct UnionDef {
+    std::string name;
+    TypeRef     tag_enum;   // TYPE_CUSTOM，指向绑定 enum
+    std::vector<UnionBranchDef> branches;
 };
 
 /**
@@ -156,6 +215,8 @@ struct AstFile {
     std::vector<std::string> imported_packages; // 解析后的直接导入包列表
     std::vector<std::string> imported_files;    // 解析后的直接导入文件规范路径
     std::vector<StructDef>  structs;
+    std::vector<EnumDef>    enums;
+    std::vector<UnionDef>   unions;
     std::vector<TopicDef>   topics;
     std::vector<ServiceDef> services;
 

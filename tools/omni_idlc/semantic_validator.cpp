@@ -1,6 +1,8 @@
 #include "semantic_validator.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cstdio>
 #include <map>
 #include <set>
 #include <vector>
@@ -65,9 +67,48 @@ static bool validateFieldNames(const std::string& owner_kind, const std::string&
     return true;
 }
 
-enum DeclarationKind { DECL_STRUCT, DECL_TOPIC, DECL_SERVICE };
-typedef std::map<std::string, DeclarationKind> DeclarationMap;
-typedef std::map<std::string, const StructDef*> StructMap;
+enum DeclarationKind { DECL_STRUCT, DECL_TOPIC, DECL_SERVICE, DECL_ENUM, DECL_UNION };
+struct DeclarationInfo {
+    DeclarationKind kind;
+    PrimitiveType   enum_underlying;
+    DeclarationInfo() : kind(DECL_STRUCT), enum_underlying(TYPE_INT32) {}
+    DeclarationInfo(DeclarationKind k, PrimitiveType u = TYPE_INT32)
+        : kind(k), enum_underlying(u) {}
+};
+typedef std::map<std::string, DeclarationInfo> DeclarationMap;
+
+static bool isSupportedEnumUnderlying(PrimitiveType type) {
+    return type == TYPE_INT8 || type == TYPE_UINT8 || type == TYPE_INT16 ||
+           type == TYPE_UINT16 || type == TYPE_INT32 || type == TYPE_UINT32;
+}
+
+static bool isValidIdentifier(const std::string& name) {
+    if (name.empty()) return false;
+    const unsigned char first = static_cast<unsigned char>(name[0]);
+    if (!(std::isalpha(first) || first == '_')) return false;
+    for (size_t i = 1; i < name.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(name[i]);
+        if (!(std::isalnum(c) || c == '_')) return false;
+    }
+    return true;
+}
+
+static bool isReservedUnionMember(const std::string& name) {
+    return name == "serialize" || name == "deserialize" || name == "clear" ||
+           name == "tag" || name == "Tag" || name == "tag_" ||
+           name == "storage_" || name == "destroy_at" ||
+           name.compare(0, 3, "is_") == 0 || name.compare(0, 4, "set_") == 0;
+}
+
+static CustomTypeKind declarationToCustomKind(DeclarationKind kind) {
+    switch (kind) {
+    case DECL_STRUCT: return CUSTOM_STRUCT;
+    case DECL_TOPIC: return CUSTOM_TOPIC;
+    case DECL_ENUM: return CUSTOM_ENUM;
+    case DECL_UNION: return CUSTOM_UNION;
+    default: return CUSTOM_UNKNOWN;
+    }
+}
 
 std::string qualifiedName(const AstFile& ast, const TypeRef& type) {
     return (type.package_name.empty() ? ast.package_name : type.package_name) +
@@ -76,13 +117,14 @@ std::string qualifiedName(const AstFile& ast, const TypeRef& type) {
 
 bool addDeclaration(const AstFile& ast, const std::string& name,
                     DeclarationKind kind, DeclarationMap& declarations,
-                    std::string& error) {
+                    std::string& error, PrimitiveType enum_underlying = TYPE_INT32) {
     if (isLanguageKeyword(name)) {
         error = "declaration name '" + ast.package_name + "." + name + "' is a language keyword";
         return false;
     }
     const std::string qualified = ast.package_name + "." + name;
-    if (!declarations.insert(std::make_pair(qualified, kind)).second) {
+    if (!declarations.insert(std::make_pair(
+            qualified, DeclarationInfo(kind, enum_underlying))).second) {
         error = "duplicate declaration '" + qualified + "'";
         return false;
     }
@@ -93,6 +135,11 @@ bool collectDeclarations(const AstFile& ast, DeclarationMap& declarations,
                          std::string& error) {
     for (size_t i = 0; i < ast.structs.size(); ++i)
         if (!addDeclaration(ast, ast.structs[i].name, DECL_STRUCT, declarations, error)) return false;
+    for (size_t i = 0; i < ast.enums.size(); ++i)
+        if (!addDeclaration(ast, ast.enums[i].name, DECL_ENUM, declarations, error,
+                            ast.enums[i].underlying)) return false;
+    for (size_t i = 0; i < ast.unions.size(); ++i)
+        if (!addDeclaration(ast, ast.unions[i].name, DECL_UNION, declarations, error)) return false;
     for (size_t i = 0; i < ast.topics.size(); ++i)
         if (!addDeclaration(ast, ast.topics[i].name, DECL_TOPIC, declarations, error)) return false;
     for (size_t i = 0; i < ast.services.size(); ++i)
@@ -137,10 +184,173 @@ bool buildVisibleDeclarations(const AstFile& ast,
     return true;
 }
 
-bool validateValueType(const AstFile& ast, const TypeRef& type,
+static const EnumDef* findEnumDefinition(const std::map<std::string, AstFile>& packages,
+                                         const std::string& package,
+                                         const std::string& name) {
+    std::map<std::string, AstFile>::const_iterator it = packages.find(package);
+    if (it == packages.end()) return NULL;
+    for (size_t i = 0; i < it->second.enums.size(); ++i) {
+        if (it->second.enums[i].name == name) return &it->second.enums[i];
+    }
+    return NULL;
+}
+
+static bool validateValueType(const AstFile& ast, TypeRef& type,
+                              const DeclarationMap& declarations,
+                              const std::string& where, bool allow_void,
+                              size_t nesting, size_t& traversal, std::string& error,
+                              bool allow_topic);
+
+static bool enumRange(PrimitiveType underlying, int64_t& min_value, int64_t& max_value) {
+    switch (underlying) {
+    case TYPE_INT8:   min_value = -128; max_value = 127; return true;
+    case TYPE_UINT8:  min_value = 0; max_value = 255; return true;
+    case TYPE_INT16:  min_value = -32768; max_value = 32767; return true;
+    case TYPE_UINT16: min_value = 0; max_value = 65535; return true;
+    case TYPE_INT32:  min_value = -2147483648LL; max_value = 2147483647LL; return true;
+    case TYPE_UINT32: min_value = 0; max_value = 4294967295LL; return true;
+    default: return false;
+    }
+}
+
+static bool validateEnumDef(const AstFile& ast, const EnumDef& def, std::string& error) {
+    const std::string owner = "enum '" + ast.package_name + "." + def.name + "'";
+    if (def.values.empty()) {
+        error = owner + " must declare at least one value";
+        return false;
+    }
+    if (!isSupportedEnumUnderlying(def.underlying)) {
+        error = owner + " has unsupported underlying type";
+        return false;
+    }
+    int64_t min_value = 0;
+    int64_t max_value = 0;
+    enumRange(def.underlying, min_value, max_value);
+    std::set<std::string> names;
+    std::set<int64_t> values;
+    for (size_t i = 0; i < def.values.size(); ++i) {
+        const EnumValueDef& value = def.values[i];
+        if (!isValidIdentifier(value.name) || isLanguageKeyword(value.name)) {
+            error = owner + " value '" + value.name +
+                    "' must be a valid non-keyword identifier";
+            return false;
+        }
+        if (!names.insert(value.name).second) {
+            error = owner + " has duplicate value name '" + value.name + "'";
+            return false;
+        }
+        if (value.value < min_value || value.value > max_value) {
+            char buf[96];
+            snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(value.value));
+            error = owner + " value '" + value.name + "' = " + buf +
+                    " is out of range for underlying type";
+            return false;
+        }
+        if (!values.insert(value.value).second) {
+            char buf[128];
+            snprintf(buf, sizeof(buf), "enum '%s.%s' has duplicate value %lld",
+                     ast.package_name.c_str(), def.name.c_str(),
+                     static_cast<long long>(value.value));
+            error = buf;
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool validateUnionDef(AstFile& ast, UnionDef& def,
+                             const std::map<std::string, AstFile>& packages,
+                             const DeclarationMap& declarations,
+                             size_t& traversal, std::string& error) {
+    const std::string owner = "union '" + ast.package_name + "." + def.name + "'";
+    const std::string tag_package = def.tag_enum.package_name.empty()
+        ? ast.package_name : def.tag_enum.package_name;
+    const std::string tag_qualified = tag_package + "." + def.tag_enum.custom_name;
+    DeclarationMap::const_iterator tag_decl = declarations.find(tag_qualified);
+    if (tag_decl == declarations.end()) {
+        error = owner + " binds unknown enum '" + tag_qualified + "'";
+        return false;
+    }
+    if (tag_decl->second.kind != DECL_ENUM) {
+        error = owner + " bound type '" + tag_qualified + "' is not an enum";
+        return false;
+    }
+    const EnumDef* tag_enum = findEnumDefinition(packages, tag_package,
+                                                def.tag_enum.custom_name);
+    if (!tag_enum) {
+        error = owner + " cannot resolve bound enum '" + tag_qualified + "'";
+        return false;
+    }
+    def.tag_enum.custom_kind = CUSTOM_ENUM;
+    def.tag_enum.enum_underlying = tag_enum->underlying;
+
+    bool has_zero = false;
+    for (size_t i = 0; i < tag_enum->values.size(); ++i) {
+        if (tag_enum->values[i].value == 0) has_zero = true;
+    }
+    if (!has_zero) {
+        error = owner + " bound enum '" + tag_qualified +
+                "' has no value 0 member reserved for Unset";
+        return false;
+    }
+    if (def.branches.empty()) {
+        error = owner + " must declare at least one branch";
+        return false;
+    }
+
+    std::set<std::string> names;
+    std::set<int64_t> tag_values;
+    for (size_t i = 0; i < def.branches.size(); ++i) {
+        UnionBranchDef& branch = def.branches[i];
+        if (!isValidIdentifier(branch.name) || isLanguageKeyword(branch.name) ||
+            isReservedUnionMember(branch.name) || branch.name == def.name) {
+            error = owner + " branch name '" + branch.name +
+                    "' is reserved or invalid in generated code";
+            return false;
+        }
+        if (!names.insert(branch.name).second) {
+            error = owner + " has duplicate branch name '" + branch.name + "'";
+            return false;
+        }
+        const EnumValueDef* tag_value = NULL;
+        for (size_t j = 0; j < tag_enum->values.size(); ++j) {
+            if (tag_enum->values[j].name == branch.tag_member) {
+                tag_value = &tag_enum->values[j];
+                break;
+            }
+        }
+        if (!tag_value) {
+            error = owner + " branch '" + branch.name + "' tag '" + branch.tag_member +
+                    "' is not a member of bound enum '" + tag_qualified + "'";
+            return false;
+        }
+        if (tag_value->value == 0) {
+            error = owner + " branch '" + branch.name + "' tag '" + branch.tag_member +
+                    "' has value 0, which is reserved for Unset";
+            return false;
+        }
+        branch.tag_value = tag_value->value;
+        if (!tag_values.insert(branch.tag_value).second) {
+            char buf[160];
+            snprintf(buf, sizeof(buf),
+                     "union '%s.%s' has duplicate branch tag value %lld",
+                     ast.package_name.c_str(), def.name.c_str(),
+                     static_cast<long long>(branch.tag_value));
+            error = buf;
+            return false;
+        }
+        if (!validateValueType(ast, branch.type, declarations,
+                               owner + " branch '" + branch.name + "'", false,
+                               0, traversal, error, true)) return false;
+    }
+    return true;
+}
+
+bool validateValueType(const AstFile& ast, TypeRef& type,
                        const DeclarationMap& declarations,
                        const std::string& where, bool allow_void,
-                       size_t nesting, size_t& traversal, std::string& error) {
+                       size_t nesting, size_t& traversal, std::string& error,
+                       bool allow_topic = false) {
     if (++traversal > IDLC_MAX_SEMANTIC_TRAVERSAL) {
         error = "semantic traversal limit exceeded";
         return false;
@@ -161,7 +371,7 @@ bool validateValueType(const AstFile& ast, const TypeRef& type,
         }
         return validateValueType(ast, *type.element_type, declarations,
                                  where + " array element", false,
-                                 nesting + 1, traversal, error);
+                                 nesting + 1, traversal, error, allow_topic);
     }
     if (!type.isCustom()) return true;
     const std::string qualified = qualifiedName(ast, type);
@@ -170,9 +380,16 @@ bool validateValueType(const AstFile& ast, const TypeRef& type,
         error = where + " references unknown or non-imported type '" + qualified + "'";
         return false;
     }
-    if (found->second != DECL_STRUCT) {
+    const DeclarationKind kind = found->second.kind;
+    const bool allowed = kind == DECL_STRUCT || kind == DECL_ENUM || kind == DECL_UNION ||
+                         (allow_topic && kind == DECL_TOPIC);
+    if (!allowed) {
         error = where + " references non-struct type '" + qualified + "'";
         return false;
+    }
+    type.custom_kind = declarationToCustomKind(kind);
+    if (kind == DECL_ENUM) {
+        type.enum_underlying = found->second.enum_underlying;
     }
     return true;
 }
@@ -287,6 +504,10 @@ bool validateFileImportVisibility(const ParseContext& ctx, std::string& error) {
             const std::string& pkg = fragment.package_name;
             for (size_t i = 0; i < fragment.structs.size(); ++i)
                 owners[pkg + "." + fragment.structs[i].name] = file;
+            for (size_t i = 0; i < fragment.enums.size(); ++i)
+                owners[pkg + "." + fragment.enums[i].name] = file;
+            for (size_t i = 0; i < fragment.unions.size(); ++i)
+                owners[pkg + "." + fragment.unions[i].name] = file;
             for (size_t i = 0; i < fragment.topics.size(); ++i)
                 owners[pkg + "." + fragment.topics[i].name] = file;
             for (size_t i = 0; i < fragment.services.size(); ++i)
@@ -330,6 +551,20 @@ bool validateFileImportVisibility(const ParseContext& ctx, std::string& error) {
                         tp.fields[j].type, file_key, file_package, ctx, owners,
                         reachable_files, reachable_packages,
                         "topic '" + tp.name + "' field '" + tp.fields[j].name + "'", error))
+                    return false;
+            }
+        }
+        for (size_t i = 0; i < fragment.unions.size(); ++i) {
+            const UnionDef& un = fragment.unions[i];
+            const std::string where = "union '" + un.name + "'";
+            if (!checkTypeImportVisibility(un.tag_enum, file_key, file_package, ctx,
+                                           owners, reachable_files, reachable_packages,
+                                           where + " bound enum", error)) return false;
+            for (size_t j = 0; j < un.branches.size(); ++j) {
+                if (!checkTypeImportVisibility(
+                        un.branches[j].type, file_key, file_package, ctx, owners,
+                        reachable_files, reachable_packages,
+                        where + " branch '" + un.branches[j].name + "'", error))
                     return false;
             }
         }
@@ -384,6 +619,10 @@ std::string annotateDuplicateDeclarationError(const std::string& error,
         bool found = false;
         for (size_t i = 0; i < fragment.structs.size(); ++i)
             if (fragment.structs[i].name == name) found = true;
+        for (size_t i = 0; i < fragment.enums.size(); ++i)
+            if (fragment.enums[i].name == name) found = true;
+        for (size_t i = 0; i < fragment.unions.size(); ++i)
+            if (fragment.unions[i].name == name) found = true;
         for (size_t i = 0; i < fragment.topics.size(); ++i)
             if (fragment.topics[i].name == name) found = true;
         for (size_t i = 0; i < fragment.services.size(); ++i)
@@ -413,7 +652,7 @@ bool validateFile(AstFile& ast, const std::map<std::string, AstFile>& packages,
     for (size_t i = 0; i < ast.structs.size(); ++i) {
         std::set<std::string> fields;
         for (size_t j = 0; j < ast.structs[i].fields.size(); ++j) {
-            const FieldDef& field = ast.structs[i].fields[j];
+            FieldDef& field = ast.structs[i].fields[j];
             if (!fields.insert(field.name).second) { error = "struct '" + ast.structs[i].name + "' has duplicate field '" + field.name + "'"; return false; }
             if (!validateValueType(ast, field.type, declarations, "struct '" + ast.structs[i].name + "' field '" + field.name + "'", false, 0, traversal, error)) return false;
         }
@@ -422,17 +661,24 @@ bool validateFile(AstFile& ast, const std::map<std::string, AstFile>& packages,
     for (size_t i = 0; i < ast.topics.size(); ++i) {
         std::set<std::string> fields;
         for (size_t j = 0; j < ast.topics[i].fields.size(); ++j) {
-            const FieldDef& field = ast.topics[i].fields[j];
+            FieldDef& field = ast.topics[i].fields[j];
             if (!fields.insert(field.name).second) { error = "topic '" + ast.topics[i].name + "' has duplicate field '" + field.name + "'"; return false; }
             if (!validateValueType(ast, field.type, declarations, "topic '" + ast.topics[i].name + "' field '" + field.name + "'", false, 0, traversal, error)) return false;
         }
         if (!validateFieldNames("topic", ast.topics[i].name, ast.topics[i].fields, error)) return false;
     }
+    for (size_t i = 0; i < ast.enums.size(); ++i) {
+        if (!validateEnumDef(ast, ast.enums[i], error)) return false;
+    }
+    for (size_t i = 0; i < ast.unions.size(); ++i) {
+        if (!validateUnionDef(ast, ast.unions[i], packages, declarations,
+                              traversal, error)) return false;
+    }
     for (size_t i = 0; i < ast.services.size(); ++i) {
-        const ServiceDef& service = ast.services[i];
+        ServiceDef& service = ast.services[i];
         std::set<std::string> methods;
         for (size_t j = 0; j < service.methods.size(); ++j) {
-            const MethodDef& method = service.methods[j];
+            MethodDef& method = service.methods[j];
             if (!methods.insert(method.name).second) { error = "service '" + service.name + "' has duplicate method '" + method.name + "'"; return false; }
             if (isLanguageKeyword(method.name)) { error = "service '" + service.name + "' method name '" + method.name + "' is a language keyword"; return false; }
             if (method.has_param && (isReservedGeneratedName(method.param.name) || isLanguageKeyword(method.param.name))) { error = "service '" + service.name + "' method '" + method.name + "' parameter name '" + method.param.name + "' is reserved by generated code"; return false; }
@@ -445,13 +691,36 @@ bool validateFile(AstFile& ast, const std::map<std::string, AstFile>& packages,
             const std::string qualified = ast.package_name + "." + service.publishes[j];
             DeclarationMap::const_iterator found = declarations.find(qualified);
             if (found == declarations.end()) { error = "service '" + service.name + "' publishes unknown topic '" + qualified + "'"; return false; }
-            if (found->second != DECL_TOPIC) { error = "service '" + service.name + "' publishes non-topic '" + qualified + "'"; return false; }
+            if (found->second.kind != DECL_TOPIC) { error = "service '" + service.name + "' publishes non-topic '" + qualified + "'"; return false; }
         }
     }
     return orderStructs(ast, traversal, error);
 }
 
-bool visitQualified(const std::string& name, const StructMap& structs,
+struct ValueTypeNode {
+    const StructDef* structure;
+    const TopicDef*  topic;
+    const UnionDef*  union_def;
+    ValueTypeNode() : structure(NULL), topic(NULL), union_def(NULL) {}
+};
+typedef std::map<std::string, ValueTypeNode> ValueTypeMap;
+
+void collectValueEdges(const ValueTypeNode& node, std::vector<const TypeRef*>& edges) {
+    if (node.structure) {
+        for (size_t i = 0; i < node.structure->fields.size(); ++i)
+            edges.push_back(&node.structure->fields[i].type);
+    }
+    if (node.topic) {
+        for (size_t i = 0; i < node.topic->fields.size(); ++i)
+            edges.push_back(&node.topic->fields[i].type);
+    }
+    if (node.union_def) {
+        for (size_t i = 0; i < node.union_def->branches.size(); ++i)
+            edges.push_back(&node.union_def->branches[i].type);
+    }
+}
+
+bool visitQualified(const std::string& name, const ValueTypeMap& values,
                      std::map<std::string, int>& states,
                      size_t depth, size_t& traversal, std::string& error) {
     if (depth > IDLC_MAX_STRUCT_DEPENDENCY_DEPTH) { error = "semantic dependency depth limit exceeded"; return false; }
@@ -459,13 +728,14 @@ bool visitQualified(const std::string& name, const StructMap& structs,
     if (states[name] == 2) return true;
     if (states[name] == 1) { error = "by-value struct cycle involving '" + name + "'"; return false; }
     states[name] = 1;
-    const StructDef& def = *structs.find(name)->second;
     const std::string package_name = name.substr(0, name.rfind('.'));
-    for (size_t i = 0; i < def.fields.size(); ++i) {
-        const TypeRef& type = def.fields[i].type;
+    std::vector<const TypeRef*> edges;
+    collectValueEdges(values.find(name)->second, edges);
+    for (size_t i = 0; i < edges.size(); ++i) {
+        const TypeRef& type = *edges[i];
         if (!type.isCustom()) continue;
         const std::string target = (type.package_name.empty() ? package_name : type.package_name) + "." + type.custom_name;
-        if (structs.find(target) != structs.end() && !visitQualified(target, structs, states, depth + 1, traversal, error)) return false;
+        if (values.find(target) != values.end() && !visitQualified(target, values, states, depth + 1, traversal, error)) return false;
     }
     states[name] = 2;
     return true;
@@ -473,12 +743,27 @@ bool visitQualified(const std::string& name, const StructMap& structs,
 
 bool validateCycles(const std::map<std::string, AstFile>& packages,
                     size_t& traversal, std::string& error) {
-    StructMap structs;
-    for (std::map<std::string, AstFile>::const_iterator p = packages.begin(); p != packages.end(); ++p)
-        for (size_t i = 0; i < p->second.structs.size(); ++i) structs[p->first + "." + p->second.structs[i].name] = &p->second.structs[i];
+    ValueTypeMap values;
+    for (std::map<std::string, AstFile>::const_iterator p = packages.begin(); p != packages.end(); ++p) {
+        for (size_t i = 0; i < p->second.structs.size(); ++i) {
+            ValueTypeNode node;
+            node.structure = &p->second.structs[i];
+            values[p->first + "." + p->second.structs[i].name] = node;
+        }
+        for (size_t i = 0; i < p->second.topics.size(); ++i) {
+            ValueTypeNode node;
+            node.topic = &p->second.topics[i];
+            values[p->first + "." + p->second.topics[i].name] = node;
+        }
+        for (size_t i = 0; i < p->second.unions.size(); ++i) {
+            ValueTypeNode node;
+            node.union_def = &p->second.unions[i];
+            values[p->first + "." + p->second.unions[i].name] = node;
+        }
+    }
     std::map<std::string, int> states;
-    for (StructMap::const_iterator it = structs.begin(); it != structs.end(); ++it)
-        if (!visitQualified(it->first, structs, states, 0, traversal, error)) return false;
+    for (ValueTypeMap::const_iterator it = values.begin(); it != values.end(); ++it)
+        if (!visitQualified(it->first, values, states, 0, traversal, error)) return false;
     return true;
 }
 

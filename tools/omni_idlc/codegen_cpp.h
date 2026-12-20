@@ -49,6 +49,8 @@ private:
     void generateSource(const AstFile& ast, std::ostream& os, const std::string& filename);
     
     void genStruct(const StructDef& s, std::ostream& os);
+    void genEnum(const EnumDef& e, std::ostream& os);
+    void genUnion(const UnionDef& u, const AstFile& ast, std::ostream& os);
     void genTopic(const TopicDef& t, const AstFile& ast, std::ostream& os);
     void genStub(const ServiceDef& svc, std::ostream& os);
     void genProxy(const ServiceDef& svc, std::ostream& os);
@@ -60,6 +62,9 @@ private:
     
     void genSerialize(const std::vector<FieldDef>& fields, const std::string& obj, std::ostream& os);
     void genDeserialize(const std::vector<FieldDef>& fields, const std::string& obj, std::ostream& os);
+    void genUnionSerialize(const UnionDef& u, const std::string& type_name, std::ostream& os);
+    void genUnionDeserialize(const UnionDef& u, const std::string& type_name, std::ostream& os);
+    void genUnionMethods(const UnionDef& u, const std::string& type_name, std::ostream& os);
     
     std::string pkg_;
     const ParseContext* context_;

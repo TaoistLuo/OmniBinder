@@ -56,6 +56,8 @@ bool fillPrimitiveTypeRef(const std::string& type_name, omnic::TypeRef& type_ref
 
     type_ref.package_name.clear();
     type_ref.custom_name.clear();
+    type_ref.custom_kind = omnic::CUSTOM_UNKNOWN;
+    type_ref.enum_underlying = omnic::TYPE_INT32;
     delete type_ref.element_type;
     type_ref.element_type = NULL;
     return true;
@@ -115,6 +117,8 @@ bool findTypeRefImpl(const omnic::ParseContext* parse_ctx, const std::string& ty
         type_ref.primitive = omnic::TYPE_ARRAY;
         type_ref.custom_name.clear();
         type_ref.package_name.clear();
+        type_ref.custom_kind = omnic::CUSTOM_UNKNOWN;
+        type_ref.enum_underlying = omnic::TYPE_INT32;
         delete type_ref.element_type;
         type_ref.element_type = new omnic::TypeRef(element_ref);
         return true;
@@ -139,6 +143,32 @@ bool findTypeRefImpl(const omnic::ParseContext* parse_ctx, const std::string& ty
             type_ref.primitive = omnic::TYPE_CUSTOM;
             type_ref.custom_name = search_type;
             type_ref.package_name = (search_package == package) ? "" : search_package;
+            type_ref.custom_kind = omnic::CUSTOM_STRUCT;
+            type_ref.enum_underlying = omnic::TYPE_INT32;
+            delete type_ref.element_type;
+            type_ref.element_type = NULL;
+            return true;
+        }
+    }
+    for (size_t i = 0; i < ast.enums.size(); ++i) {
+        if (ast.enums[i].name == search_type) {
+            type_ref.primitive = omnic::TYPE_CUSTOM;
+            type_ref.custom_name = search_type;
+            type_ref.package_name = (search_package == package) ? "" : search_package;
+            type_ref.custom_kind = omnic::CUSTOM_ENUM;
+            type_ref.enum_underlying = ast.enums[i].underlying;
+            delete type_ref.element_type;
+            type_ref.element_type = NULL;
+            return true;
+        }
+    }
+    for (size_t i = 0; i < ast.unions.size(); ++i) {
+        if (ast.unions[i].name == search_type) {
+            type_ref.primitive = omnic::TYPE_CUSTOM;
+            type_ref.custom_name = search_type;
+            type_ref.package_name = (search_package == package) ? "" : search_package;
+            type_ref.custom_kind = omnic::CUSTOM_UNION;
+            type_ref.enum_underlying = omnic::TYPE_INT32;
             delete type_ref.element_type;
             type_ref.element_type = NULL;
             return true;

@@ -63,10 +63,18 @@ std::string cTypeName(const TypeRef& type, const std::string& pkg) {
 }
 
 std::string cDeclaredTypeName(const TypeRef& type, const std::string& pkg) {
-    if (type.isCustom() && type.package_name.empty()) {
+    if (type.isCustom() && !isCEnumType(type) && type.package_name.empty()) {
         return "struct " + pkg + "_" + type.custom_name;
     }
     return cTypeName(type, pkg);
+}
+
+bool isCEnumType(const TypeRef& type) {
+    return type.primitive == TYPE_CUSTOM && type.custom_kind == CUSTOM_ENUM;
+}
+
+bool isCCompositeValueType(const TypeRef& type) {
+    return type.isArray() || (type.isCustom() && !isCEnumType(type));
 }
 
 std::string cArrayTypeName(const TypeRef& type, const std::string& pkg) {
@@ -78,7 +86,7 @@ bool arrayElementNeedsLengths(const TypeRef& type) {
 }
 
 bool isCompositePointerType(const TypeRef& type) {
-    return type.isCustom() || type.isArray();
+    return isCCompositeValueType(type);
 }
 
 bool isCStringLike(const TypeRef& type) {
@@ -121,6 +129,11 @@ std::vector<TypeRef> collectArrayTypesFromAst(const AstFile& ast, const std::str
     for (size_t i = 0; i < ast.topics.size(); ++i) {
         for (size_t j = 0; j < ast.topics[i].fields.size(); ++j) {
             collectArrayTypes(ast.topics[i].fields[j].type, pkg, arrays, names);
+        }
+    }
+    for (size_t i = 0; i < ast.unions.size(); ++i) {
+        for (size_t j = 0; j < ast.unions[i].branches.size(); ++j) {
+            collectArrayTypes(ast.unions[i].branches[j].type, pkg, arrays, names);
         }
     }
     for (size_t i = 0; i < ast.services.size(); ++i) {

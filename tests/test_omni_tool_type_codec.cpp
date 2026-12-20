@@ -3,6 +3,7 @@
 #include "type_resolver.h"
 #include "lexer.h"
 #include "parser.h"
+#include "semantic_validator.h"
 
 #include <omnibinder/buffer.h>
 
@@ -636,6 +637,227 @@ int main() {
         unlink(common_path.c_str());
         unlink(main_path.c_str());
         rmdir(dir.c_str());
+        PASS();
+    }
+
+    TEST(enum_json_name_integer_unknown_roundtrip);
+    {
+        const std::string idl =
+            "package demo;\n"
+            "enum Mode : uint8 {\n"
+            "    OFFLINE = 0,\n"
+            "    ONLINE,\n"
+            "    FAULT = 5,\n"
+            "}\n"
+            "enum Other : int16 { NEG = -2, ZERO = 0 }\n"
+            "struct Packet { Mode mode; Other other; }\n"
+            "topic Event { Mode mode; }\n";
+        std::string file_path = writeTempFile("omnibinder_enum_", ".bidl", idl);
+        AstFile ast;
+        ParseContext ctx = parseFile(file_path, ast);
+        std::string error;
+        assert(validateSemantics(ast, ctx, error));
+
+        TypeRef modeType;
+        assert(omni_cli::findTypeRef(&ctx, "Mode", "demo", modeType));
+        assert(modeType.primitive == TYPE_CUSTOM);
+        assert(modeType.custom_kind == CUSTOM_ENUM);
+        assert(modeType.enum_underlying == TYPE_UINT8);
+        TypeRef otherType;
+        assert(omni_cli::findTypeRef(&ctx, "Other", "demo", otherType));
+        assert(otherType.custom_kind == CUSTOM_ENUM);
+        assert(otherType.enum_underlying == TYPE_INT16);
+
+        type_codec::TypeCodec codec(ctx);
+        omnibinder::Buffer buf;
+        simple_json::Value namedInput(std::string("ONLINE"));
+        assert(codec.encodeToBuffer(namedInput, modeType, "demo", buf));
+        assert(buf.size() == 1 && buf.data()[0] == 1);
+        simple_json::Value decoded;
+        omnibinder::Buffer in(buf.data(), buf.size());
+        assert(codec.decodeFromBuffer(in, modeType, "demo", decoded));
+        assert(decoded.isString() && decoded.asString() == "ONLINE");
+
+        buf.clear();
+        simple_json::Value numericInput(static_cast<int64_t>(5));
+        assert(codec.encodeToBuffer(numericInput, modeType, "demo", buf));
+        assert(buf.size() == 1 && buf.data()[0] == 5);
+        decoded = simple_json::Value();
+        in = omnibinder::Buffer(buf.data(), buf.size());
+        assert(codec.decodeFromBuffer(in, modeType, "demo", decoded));
+        assert(decoded.isString() && decoded.asString() == "FAULT");
+
+        buf.clear();
+        simple_json::Value unknownInput(static_cast<int64_t>(200));
+        assert(codec.encodeToBuffer(unknownInput, modeType, "demo", buf));
+        assert(buf.size() == 1 && buf.data()[0] == 200);
+        decoded = simple_json::Value();
+        in = omnibinder::Buffer(buf.data(), buf.size());
+        assert(codec.decodeFromBuffer(in, modeType, "demo", decoded));
+        assert(decoded.isNumber() && decoded.asInt64() == 200);
+        omnibinder::Buffer reencoded;
+        assert(codec.encodeToBuffer(decoded, modeType, "demo", reencoded));
+        assert(reencoded.size() == 1 && reencoded.data()[0] == 200);
+
+        buf.clear();
+        simple_json::Value badName(std::string("NOPE"));
+        assert(!codec.encodeToBuffer(badName, modeType, "demo", buf));
+        buf.clear();
+        simple_json::Value outOfRange(static_cast<int64_t>(256));
+        assert(!codec.encodeToBuffer(outOfRange, modeType, "demo", buf));
+
+        TypeRef packetType;
+        assert(omni_cli::findTypeRef(&ctx, "Packet", "demo", packetType));
+        simple_json::Value packet;
+        packet.setObject();
+        packet.set("mode", simple_json::Value(std::string("FAULT")));
+        packet.set("other", simple_json::Value(static_cast<int64_t>(-2)));
+        buf.clear();
+        assert(codec.encodeToBuffer(packet, packetType, "demo", buf));
+        simple_json::Value packetOut;
+        in = omnibinder::Buffer(buf.data(), buf.size());
+        assert(codec.decodeFromBuffer(in, packetType, "demo", packetOut));
+        assert(packetOut.get("mode").isString());
+        assert(packetOut.get("mode").asString() == "FAULT");
+        assert(packetOut.get("other").asString() == "NEG");
+        unlink(file_path.c_str());
+        PASS();
+    }
+
+    TEST(union_json_single_key_and_unset_roundtrip);
+    {
+        const std::string idl =
+            "package demo;\n"
+            "enum PayloadTag : uint8 {\n"
+            "    PAYLOAD_UNSET = 0,\n"
+            "    PAYLOAD_CODE = 1,\n"
+            "    PAYLOAD_TEXT = 2,\n"
+            "    PAYLOAD_DATA = 3,\n"
+            "}\n"
+            "struct SensorData { int32 id; }\n"
+            "union Payload : PayloadTag {\n"
+            "    int32 code = PAYLOAD_CODE;\n"
+            "    string text = PAYLOAD_TEXT;\n"
+            "    SensorData data = PAYLOAD_DATA;\n"
+            "}\n"
+            "struct Holder { Payload payload; array<Payload> list; array<PayloadTag> tags; }\n";
+        std::string file_path = writeTempFile("omnibinder_union_", ".bidl", idl);
+        AstFile ast;
+        ParseContext ctx = parseFile(file_path, ast);
+        std::string error;
+        assert(validateSemantics(ast, ctx, error));
+
+        TypeRef payloadType;
+        assert(omni_cli::findTypeRef(&ctx, "Payload", "demo", payloadType));
+        assert(payloadType.primitive == TYPE_CUSTOM);
+        assert(payloadType.custom_kind == CUSTOM_UNION);
+        type_codec::TypeCodec codec(ctx);
+        omnibinder::Buffer buf;
+
+        simple_json::Value unset;
+        unset.setObject();
+        assert(codec.encodeToBuffer(unset, payloadType, "demo", buf));
+        assert(buf.size() == 1 && buf.data()[0] == 0);
+        simple_json::Value decoded;
+        omnibinder::Buffer in(buf.data(), buf.size());
+        assert(codec.decodeFromBuffer(in, payloadType, "demo", decoded));
+        assert(decoded.isObject() && decoded.getObject().size() == 0);
+
+        simple_json::Value code;
+        code.setObject();
+        code.set("code", simple_json::Value(static_cast<int64_t>(42)));
+        buf.clear();
+        assert(codec.encodeToBuffer(code, payloadType, "demo", buf));
+        assert(buf.size() == 5 && buf.data()[0] == 1);
+        decoded = simple_json::Value();
+        in = omnibinder::Buffer(buf.data(), buf.size());
+        assert(codec.decodeFromBuffer(in, payloadType, "demo", decoded));
+        assert(decoded.isObject() && decoded.getObject().size() == 1);
+        assert(decoded.get("code").asInt64() == 42);
+        omnibinder::Buffer reencoded;
+        assert(codec.encodeToBuffer(decoded, payloadType, "demo", reencoded));
+        assert(reencoded.size() == buf.size() && reencoded.data()[0] == 1);
+
+        simple_json::Value text;
+        text.setObject();
+        text.set("text", simple_json::Value(std::string("hello")));
+        buf.clear();
+        assert(codec.encodeToBuffer(text, payloadType, "demo", buf));
+        decoded = simple_json::Value();
+        in = omnibinder::Buffer(buf.data(), buf.size());
+        assert(codec.decodeFromBuffer(in, payloadType, "demo", decoded));
+        assert(decoded.get("text").asString() == "hello");
+
+        simple_json::Value data;
+        data.setObject();
+        simple_json::Value sensor;
+        sensor.setObject();
+        sensor.set("id", simple_json::Value(static_cast<int64_t>(7)));
+        data.set("data", sensor);
+        buf.clear();
+        assert(codec.encodeToBuffer(data, payloadType, "demo", buf));
+        decoded = simple_json::Value();
+        in = omnibinder::Buffer(buf.data(), buf.size());
+        assert(codec.decodeFromBuffer(in, payloadType, "demo", decoded));
+        assert(decoded.get("data").get("id").asInt64() == 7);
+
+        simple_json::Value multi;
+        multi.setObject();
+        multi.set("code", simple_json::Value(static_cast<int64_t>(1)));
+        multi.set("text", simple_json::Value(std::string("x")));
+        buf.clear();
+        assert(!codec.encodeToBuffer(multi, payloadType, "demo", buf));
+        simple_json::Value unknown;
+        unknown.setObject();
+        unknown.set("missing", simple_json::Value(static_cast<int64_t>(1)));
+        buf.clear();
+        assert(!codec.encodeToBuffer(unknown, payloadType, "demo", buf));
+        simple_json::Value wrongType;
+        wrongType.setObject();
+        wrongType.set("code", simple_json::Value(std::string("not-int")));
+        buf.clear();
+        assert(!codec.encodeToBuffer(wrongType, payloadType, "demo", buf));
+        buf.clear();
+        assert(!codec.encodeToBuffer(simple_json::Value(static_cast<int64_t>(3)),
+                                     payloadType, "demo", buf));
+
+        omnibinder::Buffer rawUnknown;
+        rawUnknown.writeUint8(9);
+        decoded = simple_json::Value();
+        in = omnibinder::Buffer(rawUnknown.data(), rawUnknown.size());
+        assert(!codec.decodeFromBuffer(in, payloadType, "demo", decoded));
+
+        TypeRef holderType;
+        assert(omni_cli::findTypeRef(&ctx, "Holder", "demo", holderType));
+        simple_json::Value holder;
+        holder.setObject();
+        holder.set("payload", text);
+        simple_json::Value list;
+        list.setArray();
+        list.push(code);
+        list.push(unset);
+        holder.set("list", list);
+        simple_json::Value tags;
+        tags.setArray();
+        tags.push(simple_json::Value(std::string("PAYLOAD_CODE")));
+        tags.push(simple_json::Value(static_cast<int64_t>(3)));
+        tags.push(simple_json::Value(static_cast<int64_t>(99)));
+        holder.set("tags", tags);
+        buf.clear();
+        assert(codec.encodeToBuffer(holder, holderType, "demo", buf));
+        simple_json::Value holderOut;
+        in = omnibinder::Buffer(buf.data(), buf.size());
+        assert(codec.decodeFromBuffer(in, holderType, "demo", holderOut));
+        assert(holderOut.get("payload").get("text").asString() == "hello");
+        assert(holderOut.get("list").size() == 2);
+        assert(holderOut.get("list")[0].get("code").asInt64() == 42);
+        assert(holderOut.get("list")[1].isObject());
+        assert(holderOut.get("list")[1].getObject().size() == 0);
+        assert(holderOut.get("tags")[0].asString() == "PAYLOAD_CODE");
+        assert(holderOut.get("tags")[1].asString() == "PAYLOAD_DATA");
+        assert(holderOut.get("tags")[2].isNumber());
+        assert(holderOut.get("tags")[2].asInt64() == 99);
+        unlink(file_path.c_str());
         PASS();
     }
 
