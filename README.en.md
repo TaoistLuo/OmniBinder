@@ -72,6 +72,7 @@ OmniBinder covers both **service management** and **service-to-service data path
 - **Zero external dependencies** — platform abstraction layer shields OS differences, no third-party libraries required. Core library ~500KB (stripped), suitable for resource-constrained environments
 - **CLI tooling** — `omni-cli` for service inspection, RPC calls, topic subscription, diagnostics, `pre-code` copyable call-command generation, and IDL-driven JSON I/O
 - **All-frame integrity** — protocol v2 appends a CRC32C trailer to every control/data-plane frame; corrupted frames are discarded before dispatch
+- **Optional fixed shared callback pool** — `setWorkerThreads(N)` runs service `onInvoke`/`onInvokeOneWay` callbacks concurrently on a fixed shared pool (no dynamic growth), so slow callbacks cannot block owner heartbeats/control plane/other services; callbacks for the same service/method and across services may run concurrently, and **implementers must ensure callback thread safety**; all RPC callbacks share one bounded global queue returning `ERR_BUSY` when full; default `0` keeps the original inline owner semantics
 
 ### Multi-instance services
 

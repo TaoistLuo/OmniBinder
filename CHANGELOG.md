@@ -6,6 +6,11 @@ OmniBinder 版本变更记录。版本号遵循语义化版本；协议版本独
 
 ### Added
 
+- **固定共享 RPC 回调线程池（可选）**：`OmniRuntime::setWorkerThreads(N)` / `omni_runtime_set_worker_threads()` 可在 `start()` 前启用固定 N 个共享 worker（运行期不扩容）；启用后所有本地服务的 `onInvoke` / `onInvokeOneWay` 在固定池中按主流 RPC 语义**完全并发执行**，同一服务/同一方法也可能同时执行，**业务实现者必须保证回调线程安全（强约束）**；owner 线程只做 I/O/控制面/心跳/timer/响应发送；回调内允许同步调用其它服务/方法（占用当前 worker，如 `A.a -> B.a -> A.b`，需要足够 worker）；默认 0 保持原 owner 内联执行。
+- 所有 RPC 回调共享唯一一个全局有界队列，等待队列长度由 `setWorkerQueueLimit(Q)` / `omni_runtime_set_worker_queue_limit()` 控制（不含正在执行，默认 64，0 表示不排队；全局最多 N + Q 个在途）；队列满时带响应 RPC 返回 `ERR_BUSY (-504)`，one-way 丢弃并记录日志；不按服务/订阅建独立队列。
+- `EventLoop` 增加内部投递队列：一方面使 worker 回调结果在 owner reply-wait 嵌套轮询期间也能被处理；另一方面 worker 回调内发起的 runtime API 以内部任务进入 owner，使 `A.a -> B.a -> A.b` 这类同 runtime 跨服务/跨方法同步回调链可在嵌套等待中推进，同时仍保持外部线程用户 pending API functor 在 reply wait 期间不执行的既有语义。
+- 完全并发且不按方法加锁；`unregisterService()` 遇到该服务仍有在途/排队 worker 回调时返回 `ERR_BUSY`；`stop()` 丢弃未开始排队任务并等待正在执行的回调返回后回收 Service/entry；worker 回调内发起的 runtime API 使用内部投递队列，使 owner 在嵌套 waitForReply 期间仍可推进 `A.a -> B.a -> A.b` 等同 runtime 同步调用链。
+
 - **IDL 支持多文件共用同一 package**：`package` 作为逻辑作用域可由多个 `.bidl` 文件片段组成；同包文件之间可 `import` 定义文件，同包 import 不创建新命名空间，类型仍以短名引用。
 - 编译器 `omni-idlc` 支持一个或多个输入文件、同包 AST 合并、`--no-import-generation` 与 `--output-basename=<name>`；多文件包统一生成一份 `<package>.bidl.h/.cpp`（C 为 `<package>.bidl_c.h/.c`），单文件包保持原输出名。
 - 语义校验增加文件级 import 可见性：同包跨文件引用类型/发布 topic 但未 import 定义文件时报错并指出文件；跨文件重复声明报错并列出冲突来源文件。
@@ -15,6 +20,7 @@ OmniBinder 版本变更记录。版本号遵循语义化版本；协议版本独
 ### 验证
 
 - 多文件同 package IDL 覆盖：import 闭包合并、未 import 同包定义报错、跨文件重复声明报错并列出文件、单文件/多文件输出命名、C/C++ 生成、CMake 分组与下游构建。
+- 固定 worker 池覆盖：慢 RPC/one-way 不阻塞其他服务 RPC、同服务同方法并发执行、`A.a -> B.a -> A.b` 跨服务/跨方法同步调用链（含同 runtime self-proxy 嵌套等待）、全局队列上限 `ERR_BUSY`、在途回调时注销拒绝、`stop()` 等待回调完成；ASan/UBSan 与 TSan 回归无报告。
 - 同一个 `OmniRuntime` 注册包内两个不同名服务并由生成的 Proxy 调用成功的集成测试（`test_multi_file_package`）。
 - Release 全量 CTest、ASan/UBSan 与 TSan 定向回归通过（无 sanitizer 报告）。
 

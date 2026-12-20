@@ -17,6 +17,7 @@ EventLoop::EventLoop()
     , next_timer_id_(1)
     , closed_(false)
     , functor_wakeup_pending_(false)
+    , internal_pending_(false)
 {
     backend_ = platform::createEventBackend();
     if (!backend_->init()) {
@@ -57,6 +58,8 @@ EventLoop::~EventLoop()
     {
         std::lock_guard<std::mutex> lock(pending_mutex_);
         pending_functors_.clear();
+        internal_functors_.clear();
+        internal_pending_.store(false, std::memory_order_release);
     }
 
     OMNI_LOG_DEBUG(LOG_TAG, "EventLoop destroyed");
@@ -172,6 +175,9 @@ void EventLoop::pollOnceInternal(int timeout_ms, bool process_functors)
     }
 
     processTimers();
+
+    // 框架内部完成回调在普通轮询与 reply-wait 嵌套轮询中都推进
+    processPendingInternalFunctors();
 
     if (process_functors) {
         processPendingFunctors();
@@ -374,6 +380,23 @@ bool EventLoop::post(const Functor& func)
     return true;
 }
 
+bool EventLoop::postInternal(const Functor& func)
+{
+    if (!backend_) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(pending_mutex_);
+        if (closed_) {
+            return false;
+        }
+        internal_functors_.push_back(func);
+        internal_pending_.store(true, std::memory_order_release);
+    }
+    wakeup();
+    return true;
+}
+
 void EventLoop::onWakeup(int fd, uint32_t events)
 {
     (void)events;
@@ -389,6 +412,24 @@ void EventLoop::processPendingFunctors()
         functors.swap(pending_functors_);
     }
 
+    for (size_t i = 0; i < functors.size(); ++i) {
+        if (functors[i]) {
+            functors[i]();
+        }
+    }
+}
+
+void EventLoop::processPendingInternalFunctors()
+{
+    if (!internal_pending_.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::vector<Functor> functors;
+    {
+        std::lock_guard<std::mutex> lock(pending_mutex_);
+        functors.swap(internal_functors_);
+        internal_pending_.store(false, std::memory_order_release);
+    }
     for (size_t i = 0; i < functors.size(); ++i) {
         if (functors[i]) {
             functors[i]();

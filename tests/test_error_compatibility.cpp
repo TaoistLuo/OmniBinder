@@ -60,6 +60,7 @@ const ErrorExpectation kPublicErrors[] = {
     {ErrorCode::ERR_DESERIALIZE,         -501, "Deserialize error"},
     {ErrorCode::ERR_BUFFER_OVERFLOW,     -502, "Buffer overflow"},
     {ErrorCode::ERR_BUFFER_UNDERFLOW,    -503, "Buffer underflow"},
+    {ErrorCode::ERR_BUSY,                -504, "Busy"},
 };
 
 TEST(ErrorCodeCompatibilityTest, PublicValuesAndStringsRemainStable) {

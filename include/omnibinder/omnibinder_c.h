@@ -66,6 +66,7 @@
 #define OMNI_ERR_IDL_MISMATCH      (-208)
 #define OMNI_ERR_SERIALIZE         (-500)
 #define OMNI_ERR_DESERIALIZE       (-501)
+#define OMNI_ERR_BUSY              (-504)
 
 /* @brief 标记生成的服务端实现函数；展开为 void
  * @details 生成头文件使用 omni_impl 声明 <pkg>_<Service>_impl_*；业务定义函数体时
@@ -332,6 +333,17 @@ void omni_runtime_set_heartbeat_policy(omni_runtime_t* client,
 
 /* @brief 设置 RPC 调用的默认超时时间（毫秒） */
 void omni_runtime_set_default_timeout(omni_runtime_t* client, uint32_t timeout_ms);
+
+/* @brief 设置共享 RPC 回调 worker 线程数（固定大小，0=保持 owner 线程内联执行）
+ * @note  必须在 omni_runtime_start 之前调用；之后调用忽略。
+ *        启用后回调完全并发（同服务/同方法也可能同时执行），业务负责线程安全。 */
+void omni_runtime_set_worker_threads(omni_runtime_t* client, uint32_t threads);
+
+/* @brief 设置共享 worker 全局等待队列长度（不含正在执行的任务，默认 64；0=不排队）
+ * @note  必须在 omni_runtime_start 之前调用；全局最多 N + waiting_limit 个在途回调，
+ *        队列满返回 OMNI_ERR_BUSY。启用 worker 后 RPC 回调完全并发，业务负责线程安全。 */
+void omni_runtime_set_worker_queue_limit(omni_runtime_t* client,
+                                         uint32_t waiting_limit);
 
 /* @brief 覆盖本机标识符 host_id（同机判断与 SHM 端点派生）
  * @note  必须在 omni_runtime_init 之前调用；空串表示使用平台默认机器标识。

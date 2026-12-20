@@ -23,6 +23,7 @@ set(OMNIBINDER_SOURCES
     core/runtime_dispatch.cpp
     core/runtime_diag.cpp
     core/runtime_config.cpp
+    core/service_executor.cpp
     core/sm_control_channel.cpp
     core/pending_reply_table.cpp
     core/rpc_runtime.cpp

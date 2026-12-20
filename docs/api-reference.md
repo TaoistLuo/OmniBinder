@@ -213,6 +213,7 @@ OmniRuntime 是用户使用 OmniBinder 的主要入口，负责与 ServiceManage
 - 内部核心状态由单个 owner event-loop 串行驱动
 - 非 owner 线程发起的同步调用，会投递到 owner event-loop 执行并等待结果
 - `TopicCallback` 与 `ServiceWatchCallback` 默认在 owner event-loop 线程执行
+- 配置 `setWorkerThreads(N)` 后，`onInvoke`/`onInvokeOneWay` 在固定 N 线程共享池**完全并发**执行（同一服务/同一方法也可能同时执行；业务实现者必须保证线程安全）；owner 仍处理 I/O/控制面/响应发送；所有 RPC 回调共享一个全局有界队列，满时返回 `ERR_BUSY`。默认 0 保持原内联语义
 - `start()` / `stop()` 的并发协作规则见 [线程模型文档](threading-model.md)
 
 #### 并发语义摘要
@@ -222,7 +223,7 @@ OmniRuntime 是用户使用 OmniBinder 的主要入口，负责与 ServiceManage
 | 持续驱动 | `start()` | 线程安全；同一时刻只允许一个线程驱动 event-loop |
 | 停止 | `stop()` | 可从任意线程并发调用 |
 | 同步阻塞 | `lookupService()`、`listServices()`、`listServiceInstances()`、`queryInterfaces()`、`invoke()`、`connectServiceInstance()`、`disconnectServiceInstance()`、`publishTopic()`、`subscribeTopic()` | 可从任意线程安全调用，但内部发送/等待/状态写入由 owner event-loop 串行处理 |
-| 异步/配置 | `invokeOneWay()`、`broadcast()`、`setHeartbeatPolicy()`、`setDefaultTimeout()` | 可从任意线程安全调用；`setHeartbeatPolicy` 必须在 `init()` 前调用，不投递 event-loop |
+| 异步/配置 | `invokeOneWay()`、`broadcast()`、`setHeartbeatPolicy()`、`setDefaultTimeout()`、`setWorkerThreads()`、`setWorkerQueueLimit()` | 可从任意线程安全调用；`setHeartbeatPolicy` 必须在 `init()` 前调用；worker 配置必须在 `start()` 前调用，不投递 event-loop |
 | 回调 | `TopicCallback`、`ServiceWatchCallback` | 默认在 owner event-loop 线程执行 |
 
 #### 超时与阻塞语义
@@ -636,6 +637,15 @@ public:
     // 设置默认调用超时（毫秒）
     void setDefaultTimeout(uint32_t timeout_ms);
 
+    // 设置固定共享 RPC 回调 worker 线程数；0 = 内联 owner 线程执行（默认）；必须在 start() 前调用
+    // 启用后所有服务的 onInvoke/onInvokeOneWay 在固定 N 线程共享池完全并发执行；
+    // 同一服务/同一方法可同时执行，业务实现者必须保证线程安全；不动态扩容；
+    // 回调内可同步调用其它服务/方法（占用当前 worker，如 A.a->B.a->A.b 需要足够 worker）
+    void setWorkerThreads(uint32_t threads);
+
+    // 设置 worker 全局等待队列长度（不含正在执行；默认 64，0 = 不排队）；全局最多 N + Q 个在途；满时返回 ERR_BUSY；必须在 start() 前调用
+    void setWorkerQueueLimit(uint32_t waiting_limit);
+
     // 设置服务端 RPC 回复发送的专用超时预算（毫秒），0 表示仅尝试一次（不等待）
     // 该预算独立于 setDefaultTimeout，默认值 DEFAULT_REPLY_SEND_TIMEOUT（1000ms）
     void setReplySendTimeout(uint32_t ms);
@@ -1001,6 +1011,7 @@ enum class ErrorCode : int32_t {
     ERR_DESERIALIZE         = -501,
     ERR_BUFFER_OVERFLOW     = -502,
     ERR_BUFFER_UNDERFLOW    = -503,
+    ERR_BUSY                = -504,  // worker 全局在途回调队列已满
 };
 
 // 错误码转字符串
@@ -1270,6 +1281,7 @@ extern "C" {
 #define OMNI_ERR_IDL_MISMATCH      (-208)
 #define OMNI_ERR_SERIALIZE         (-500)
 #define OMNI_ERR_DESERIALIZE       (-501)
+#define OMNI_ERR_BUSY              (-504)
 
 /* 不透明句柄 */
 typedef struct omni_runtime_t  omni_runtime_t;
@@ -1421,6 +1433,12 @@ void        omni_runtime_set_heartbeat_policy(omni_runtime_t* runtime,
                                                uint32_t interval_ms,
                                                uint32_t timeout_ms);
 void        omni_runtime_set_default_timeout(omni_runtime_t* runtime, uint32_t timeout_ms);
+/* 固定共享 RPC 回调 worker 线程池；必须在 omni_runtime_start 之前调用；0 = owner 内联（默认）
+ * 启用后 RPC 回调完全并发（同一服务/方法也可能同时执行），业务实现者必须保证线程安全 */
+void        omni_runtime_set_worker_threads(omni_runtime_t* runtime, uint32_t threads);
+/* 全局等待队列长度（不含正在执行，默认 64，0 = 不排队）；全局最多 N + Q 个在途；满时返回 OMNI_ERR_BUSY (-504) */
+void        omni_runtime_set_worker_queue_limit(omni_runtime_t* runtime,
+                                                uint32_t waiting_limit);
 /* 覆盖本机 host_id（同机判断 + SHM 端点派生）；必须在 init 之前调用，空串用平台默认 */
 void        omni_runtime_set_host_id(omni_runtime_t* runtime, const char* host_id);
 const char* omni_runtime_host_id(const omni_runtime_t* runtime);

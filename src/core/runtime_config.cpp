@@ -62,6 +62,24 @@ void OmniRuntime::Impl::setReplySendTimeout(uint32_t ms) {
     });
 }
 
+void OmniRuntime::Impl::setWorkerThreads(uint32_t threads) {
+    std::lock_guard<std::recursive_mutex> lock(api_mutex_);
+    if (started_) {
+        OMNI_LOG_WARN("OmniRuntimeConfig", "setWorkerThreads ignored after start()");
+        return;
+    }
+    worker_threads_ = threads;
+}
+
+void OmniRuntime::Impl::setWorkerQueueLimit(uint32_t waiting_limit) {
+    std::lock_guard<std::recursive_mutex> lock(api_mutex_);
+    if (started_) {
+        OMNI_LOG_WARN("OmniRuntimeConfig", "setWorkerQueueLimit ignored after start()");
+        return;
+    }
+    worker_queue_limit_ = waiting_limit;
+}
+
 std::string OmniRuntime::Impl::hostId() const {
     // 直接加锁拷贝，避免返回内部引用导致跨线程数据竞争
     std::lock_guard<std::recursive_mutex> lock(api_mutex_);

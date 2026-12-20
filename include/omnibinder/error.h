@@ -98,6 +98,9 @@ enum class ErrorCode : int32_t {
     ERR_DESERIALIZE         = -501,
     ERR_BUFFER_OVERFLOW     = -502,
     ERR_BUFFER_UNDERFLOW    = -503,
+
+    // 执行器背压 (-504)
+    ERR_BUSY                = -504,
 };
 
 /* @brief 错误码转字符串 */

@@ -24,7 +24,7 @@
 - RPC：`invoke()`、`invokeOneWay()`
 - 服务状态 watch：`watchServices()`、`unwatchServices()`
 - 话题：`publishTopic()`、`broadcast()`、`subscribeTopic()`、`unsubscribeTopic()`（含 `TopicSubscriptionSelector` 重载）
-- 配置：`setHeartbeatPolicy()`、`setDefaultTimeout()`、`setHostId()`、`hostId()`、`setRuntimeId()`、`runtimeId()`
+- 配置：`setHeartbeatPolicy()`、`setDefaultTimeout()`、`setWorkerThreads()`、`setWorkerQueueLimit()`、`setHostId()`、`hostId()`、`setRuntimeId()`、`runtimeId()`
 
 这里的“线程安全”含义是：
 
@@ -40,7 +40,7 @@
 | 持续驱动 | `start()` | 线程安全；同一时刻只允许一个线程调用 `start()` 承担 owner event-loop 驱动职责 |
 | 停止 | `stop()` | 可从任意线程安全调用；必须可靠唤醒 owner event-loop 并使 `start()` 返回 |
 | 状态查询 | `isRunning()`、`hostId()` | 可从任意线程并发读取，但返回值只保证内部状态的可见性，不代表更强的事务语义 |
-| 配置 | `setHeartbeatPolicy()`、`setDefaultTimeout()`、`setHostId()`、`setRuntimeId()` | 可从任意线程安全调用；`setHostId()` / `setHeartbeatPolicy()` / `setRuntimeId()` 必须在 `init()` 之前调用，init 后调用被忽略 |
+| 配置 | `setHeartbeatPolicy()`、`setDefaultTimeout()`、`setWorkerThreads()`、`setWorkerQueueLimit()`、`setHostId()`、`setRuntimeId()` | 可从任意线程安全调用；`setHostId()` / `setHeartbeatPolicy()` / `setRuntimeId()` 必须在 `init()` 之前调用；worker 配置必须在 `start()` 之前调用，启动后调用被忽略 |
 | 服务发现 | `lookupService()`、`listServices()`、`listServiceInstances()`、`queryInterfaces()` | 可从任意线程安全调用；同步等待与缓存更新由 owner event-loop 串行处理 |
 | 连接管理 | `connectService()`、`connectServiceInstance()`、`disconnectService()`、`disconnectServiceInstance()`、`isServiceConnected()`、`isServiceInstanceConnected()` | 可从任意线程安全调用；连接建立/断开与 SM 交互由 owner event-loop 串行处理 |
 | RPC | `invoke()`、`invokeOneWay()` | 可从任意线程安全调用；同步调用允许阻塞调用线程，但内部发送/等待/状态更新由 owner event-loop 串行处理 |
@@ -79,19 +79,37 @@
 
 ## 2.2 回调线程语义
 
+### 默认模式（worker_threads = 0）
+
 以下回调统一在 owner event-loop 线程执行：
 
 - `TopicCallback` / `TopicSourceCallback`（后者携带发布者 host_id + instance_id）
 - `ServiceWatchCallback`（携带逻辑实例 name + instance_id 与 online 状态；host_id 仅作部署元数据）
-- 服务端请求处理相关回调
-- 连接断开、topic 发布者通知等内部派发回调
+- 服务端 `onInvoke()` / `onInvokeOneWay()`
+- `onStart()`、`onStop()`、连接断开、topic 发布者通知等内部派发回调
+
+此时一个慢 `onInvoke()` 会阻塞整个 runtime，适合通过独立进程/runtime 隔离慢服务。
+
+### 可选固定共享 worker 池（`setWorkerThreads(N)`，N > 0）
+
+- 必须在 `start()` 之前配置；启动时创建固定 N 个线程（不动态扩容），`stop()` 时停止并 join；
+- 所有本地服务的 `onInvoke()` / `onInvokeOneWay()` 在固定 N 个共享 worker 中**完全并发执行**；owner 线程继续处理 TCP/SHM I/O、控制面、心跳、timer、重连、入站校验与响应发送；
+- **同一服务、同一方法都可能同时执行多个回调，实现者必须自行保证业务对象的线程安全（强约束，按主流 RPC 语义）**；框架不按服务/方法加串行锁；
+- 所有 RPC 回调共享唯一一个全局有界队列，由 `setWorkerQueueLimit(Q)` 限制等待队列长度（不含正在执行；默认 64，0 表示不排队）；全局最多 N + Q 个在途回调，队列满时带响应 RPC 返回 `ERR_BUSY`（-504），one-way 丢弃并记录日志；
+- worker 回调内允许通过生成 Proxy 同步调用其它服务/方法（包括同 runtime 本地服务），例如 `A.a -> B.a -> A.b`；每个同步等待占用当前 worker，三段链至少需要 3 个 worker；同一入口同步循环调用（如 `A.a -> B.a -> A.a`）仍禁止，会等待直至 RPC 超时；
+- worker 回调内发起的 runtime API 经内部投递队列在 owner 上执行，owner 即使在嵌套 `waitForReply` 期间也能推进这些调用；外部线程的普通 `post()` 语义保持 reply-wait 期间不执行；
+- 固定 N 线程满时请求排队、超时或返回 `ERR_BUSY`，不会扩容；
+- `TopicCallback`、`ServiceWatchCallback`、`onStart()`、`onStop()`、`onClientConnected()` 等仍由 owner 线程执行；慢 topic/watch 回调仍会阻塞 owner；
+- 服务仍有在途或排队 worker 回调时 `unregisterService()` 返回 `ERR_BUSY`；需先停止流量/等待回调完成再注销；
+- `stop()` 会丢弃尚未开始的排队请求，并等待正在执行的用户回调返回后再释放 Service/entry；若用户回调永久卡死，`stop()` 也会等待，需由进程守护重启兜底；
+- 使用固定池时尚未提供服务端队列 deadline 取消；调用方超时后，已入队的服务端请求仍可能被执行，业务需保证幂等/自行控制并发。
 
 **重要限制：**
 
-- 不建议在 `TopicCallback`、`ServiceWatchCallback`、服务端 `onInvoke()`、`onStart()`、`onStop()` 等 owner event-loop 线程回调中，再对同一个 `OmniRuntime` 发起**同步阻塞 API**（如 `invoke()`、`lookupService()`、`subscribeTopic()`）
+- `TopicCallback`、`ServiceWatchCallback`、`onStart()`、`onStop()` 等仍在 owner event-loop 线程执行，不建议在这些回调中再发起**同步阻塞 API**（如 `invoke()`、`lookupService()`、`subscribeTopic()`）；worker 内同步 Proxy 调用可行但会占用 worker，需按嵌套深度配置线程数并依赖 RPC 超时避免业务循环依赖
 - 回调中应尽量只做轻量处理，必要时把后续同步工作转交给其他线程或异步任务
 
-当前实现采用纯错误码模型，不依赖 C++ 异常。所有业务回调（`onInvoke`、`onClientConnected`、`onClientDisconnected` 等）均不应抛出异常。如果业务代码抛出未捕获异常，程序将直接终止。
+当前实现采用纯错误码模型，不依赖 C++ 异常。所有业务回调（`onInvoke`、`onClientConnected`、`onClientDisconnected` 等）均不应抛出异常。worker 任务捕获到异常时返回错误码而不是让线程终止，但业务仍应避免抛异常。
 
 ---
 
@@ -115,7 +133,7 @@
   -> 进入 event-loop，直到 stop()
 ```
 
-`start()` 不会创建线程。业务需要自己创建线程：
+默认配置下 `start()` 不创建额外线程；配置了 `setWorkerThreads(N)` 时会创建固定 N 个共享 worker 线程。`start()` 本身仍阻塞当前调用线程，业务需要自己创建驱动线程：
 
 ```cpp
 std::thread runtime_thread([&runtime]() {
@@ -179,10 +197,11 @@ runtime.stop();
 runtime_thread.join();
 ```
 
-## 5. 回调线程语义（不变）
+## 5. 回调线程语义
 
-所有 topic / service watch / onInvoke / onStart 回调在 owner event-loop 线程执行。
-`onStart()` 在 `start()` 的激活流程中执行，不在 `registerService()` 中提前执行。
+- 默认（`worker_threads == 0`）：所有 topic / service watch / onInvoke / onInvokeOneWay / onStart 回调在 owner event-loop 线程执行。
+- 启用 worker 池（`worker_threads > 0`）：仅 `onInvoke` / `onInvokeOneWay` 在共享 worker 线程执行；topic / service watch / onStart / onStop / onClient* 仍由 owner event-loop 线程执行。
+- `onStart()` 在 `start()` 的激活流程中执行，不在 `registerService()` 中提前执行。
 
 ---
 

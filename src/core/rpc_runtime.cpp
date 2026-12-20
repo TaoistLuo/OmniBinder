@@ -71,7 +71,9 @@ int RpcRuntime::waitForReply(uint32_t seq, uint32_t timeout_ms,
     } guard(*this, in_wait_for_reply_, wait_deadline_ms_);
 
     if (!beginWait(timeout_ms)) {
-        OMNI_LOG_WARN(LOG_TAG_RPC, "Re-entrant waitForReply detected, this may cause issues");
+        // 嵌套同步调用（A.a -> B.a -> A.b，含同 runtime worker 回调）会进入此路径；
+        // WaitStateGuard 会保存并恢复外层等待截止时间，回复按 sequence 独立匹配。
+        OMNI_LOG_DEBUG(LOG_TAG_RPC, "Nested waitForReply active");
     }
 
     table.beginWait(seq);

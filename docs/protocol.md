@@ -744,6 +744,7 @@ enum class ErrorCode : int32_t {
     ERR_DESERIALIZE         = -501,   // 反序列化失败
     ERR_BUFFER_OVERFLOW     = -502,   // Buffer 溢出
     ERR_BUFFER_UNDERFLOW    = -503,   // Buffer 下溢
+    ERR_BUSY                = -504,   // worker 全局在途回调队列已满（服务端可返回）
 };
 
 } // namespace omnibinder

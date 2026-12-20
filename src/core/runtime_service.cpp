@@ -381,6 +381,14 @@ int OmniRuntime::Impl::unregisterServiceInternal(Service* service) {
     if (it == local_services_.end()) {
         return static_cast<int>(ErrorCode::ERR_SERVICE_NOT_FOUND);
     }
+
+    // worker 回调排队/执行期间不能释放 entry/Service；调用方需等待回调完成后再注销。
+    if (it->second->worker_callbacks > 0) {
+        OMNI_LOG_WARN(LOG_TAG,
+                      "unregister busy: service=%s has %u worker callbacks outstanding",
+                      name.c_str(), static_cast<unsigned>(it->second->worker_callbacks));
+        return static_cast<int>(ErrorCode::ERR_BUSY);
+    }
     
     Message msg(MessageType::MSG_UNREGISTER, allocSequence());
     if (!msg.payload.writeString(name)) {

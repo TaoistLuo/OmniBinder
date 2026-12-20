@@ -75,6 +75,7 @@ const size_t   MAX_ARRAY_ELEMENTS           = 1024u * 1024u;
 const size_t   MAX_ZERO_WIRE_ARRAY_ELEMENTS = 4096u;
 const size_t   MAX_PUBLISHED_TOPICS         = 4096u;
 const size_t   MAX_PUBLISHED_TOPICS_BYTES   = 512u * 1024u;
+const uint32_t DEFAULT_WORKER_QUEUE_LIMIT = 64u;  // 每个 runtime 的 worker 回调等待队列上限
 const uint32_t RUNTIME_DIAG_CAP_WATCH       = 1u;
 
 /* @brief 规范化心跳间隔：0 使用默认值，低于下限则抬到下限 */

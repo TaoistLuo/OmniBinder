@@ -37,6 +37,13 @@ public:
     void ResetSensor(int32_t sensor_id) override {
         last_reset.store(sensor_id);
     }
+    demomf::Status ResetSensorAndReport(int32_t sensor_id) override {
+        last_reset.store(sensor_id);
+        demomf::Status status;
+        status.code = 0;
+        status.message = "reset";
+        return status;
+    }
     std::atomic<int32_t> last_reset;
 };
 
@@ -101,4 +108,56 @@ TEST(MultiFilePackageIntegration, SameRuntimeRegistersServicesFromSamePackageFil
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     EXPECT_EQ(control.last_reset.load(), 1234);
+}
+
+
+TEST(MultiFilePackageIntegration, SameRuntimeHostsServicesAndConnectsGeneratedProxies) {
+    TestPid sm_pid = startProcess("./target/bin/service_manager", "--port", "19993",
+                                  "--log-level", "3");
+    ASSERT_GT(sm_pid, 0);
+    struct SmGuard {
+        TestPid pid;
+        explicit SmGuard(TestPid p) : pid(p) {}
+        ~SmGuard() { if (pid > 0) stopProcess(pid); }
+    } sm_guard(sm_pid);
+    ASSERT_TRUE(waitPortReady(kSmPort, 30));
+
+    OmniRuntime runtime;
+    ASSERT_EQ(runtime.init("127.0.0.1", kSmPort), 0);
+    SensorImpl sensor;
+    ControlImpl control;
+    ASSERT_EQ(runtime.registerService(&sensor), 0);
+    ASSERT_EQ(runtime.registerService(&control), 0);
+
+    // 同一 runtime 既托管本地服务，也挂载指向这些服务的生成 Proxy
+    demomf::SensorServiceProxy sensor_proxy(runtime);
+    demomf::ControlServiceProxy control_proxy(runtime);
+    test::RuntimeThread owner(runtime);
+    for (int waited = 0; waited < 5000
+         && !(runtime.isReady() && sensor_proxy.isConnected() && control_proxy.isConnected());
+         waited += 20) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_TRUE(runtime.isReady());
+    ASSERT_TRUE(sensor_proxy.isConnected());
+    ASSERT_TRUE(control_proxy.isConnected());
+
+    auto latest = sensor_proxy.GetLatestData();
+    ASSERT_TRUE(latest.ok()) << latest.error();
+    EXPECT_EQ(latest.value().sensor_id, 7);
+    EXPECT_DOUBLE_EQ(latest.value().temperature, 25.5);
+
+    demomf::SensorData input;
+    input.sensor_id = 55;
+    input.temperature = 21.0;
+    auto calibrated = sensor_proxy.Calibrate(input);
+    ASSERT_TRUE(calibrated.ok()) << calibrated.error();
+    EXPECT_EQ(calibrated.value().code, 55);
+    EXPECT_EQ(calibrated.value().message, "calibrated");
+
+    EXPECT_EQ(control_proxy.ResetSensor(4321), 0);
+    for (int waited = 0; waited < 2000 && control.last_reset.load() != 4321; waited += 10) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_EQ(control.last_reset.load(), 4321);
 }

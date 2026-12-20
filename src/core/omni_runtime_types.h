@@ -43,6 +43,7 @@
 #include <map>
 #include <vector>
 #include <set>
+#include <memory>
 
 namespace omnibinder {
 
@@ -109,12 +110,15 @@ struct LocalServiceEntry {
     std::map<std::string, int>       runtime_sessions;
     // 已注册到 EventLoop 的端点级 fd（含 TCP 客户端 fd / SHM liveness fd）
     std::set<int>                    endpoint_fds;
+    // worker 池中该服务的在途/排队回调数（owner 线程访问；>0 时拒绝注销防 UAF）
+    uint32_t worker_callbacks;
 
     bool     diag_enabled;
     uint32_t diag_topic_id;
 
     LocalServiceEntry()
         : service(NULL), port(0)
+        , worker_callbacks(0)
         , diag_enabled(false), diag_topic_id(0) {}
 
     ~LocalServiceEntry() {
@@ -139,6 +143,36 @@ private:
     LocalServiceEntry& operator=(const LocalServiceEntry&);
 };
 
+/*
+ * @brief  单次入站 RPC 的 worker 执行任务
+ * @details 请求在 owner 侧完成协议/接口/IDL 校验后拷贝到本任务；
+ *          worker 只调用 Service::onInvoke，完成后把结果交回 owner 发送响应。
+ *          回调完全并发（同一服务/同一方法可同时执行）；实现者负责线程安全。
+ */
+struct WorkerInvokeJob {
+    std::string service_name;
+    Service* service;
+    LocalServiceEntry* entry;
+    uint32_t sequence;
+    uint32_t method_id;
+    int client_id;
+    uint64_t client_generation;
+    bool expect_reply;
+    std::string transport_label;
+    Buffer request;
+    InvokeDispatchStatus status;
+    int error_code;
+    Buffer response;
+
+    WorkerInvokeJob()
+        : service(NULL), entry(NULL), sequence(0), method_id(0), client_id(-1),
+          client_generation(0), expect_reply(false),
+          status(InvokeDispatchStatus::INVOKE_FAILED), error_code(0) {}
+};
+
+/*
+ * @brief  远端服务自动重连配置与恢复状态
+ */
 struct ReconnectConfig {
     bool     enabled;
     uint32_t interval_ms;

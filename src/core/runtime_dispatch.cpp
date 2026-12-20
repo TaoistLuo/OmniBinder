@@ -441,6 +441,27 @@ void OmniRuntime::Impl::onServiceClientDisconnected(const std::string& name, int
     }
 }
 
+void OmniRuntime::Impl::sendInvokeResultReply(const std::string& name,
+                                               LocalServiceEntry* entry,
+                                               int client_id, uint32_t seq,
+                                               const InvokeDispatchResult& result) {
+    if (!entry) return;
+    Message reply = (result.status == InvokeDispatchStatus::SUCCESS)
+        ? makeInvokeSuccessReply(seq, result.response)
+        : makeInvokeErrorReply(seq, static_cast<ErrorCode>(
+            result.error_code != 0 ? result.error_code
+                                   : static_cast<int>(ErrorCode::ERR_INVOKE_FAILED)));
+    emitDiagHook(entry, DIAG_EVENT_RESPONSE, reply);
+    // emitDiagHook 可能经话题分发执行用户回调并注销服务（约束 1）
+    if (!isEntryAlive(name, entry)) return;
+    std::map<int, IMessageConnection*>::iterator tit = entry->clients.find(client_id);
+    IMessageConnection* transport = (tit != entry->clients.end()) ? tit->second : NULL;
+    if (transport && !sendOnFd(transport, reply)) {
+        OMNI_LOG_WARN(LOG_TAG, "invoke_reply_send_failed service=%s client=%d seq=%u status=%d",
+                      name.c_str(), client_id, seq, result.error_code);
+    }
+}
+
 void OmniRuntime::Impl::onInvokeRequest(const std::string& service_name, int client_id,
                                         const Message& msg,
                                         const char* transport_label) {
@@ -460,26 +481,43 @@ void OmniRuntime::Impl::onInvokeRequest(const std::string& service_name, int cli
     service = entry->service;
     if (!service) return;
 
+    if (service_executor_) {
+        uint32_t method_id = 0;
+        Buffer request;
+        bool need_handler = false;
+        InvokeDispatchResult prepared = prepareLocalInvoke(
+            service, msg, transport_label, service_name.c_str(),
+            method_id, request, need_handler);
+        if (!isEntryAlive(service_name, entry)) return;
+        if (!need_handler) {
+            sendInvokeResultReply(service_name, entry, client_id, msg.getSequence(), prepared);
+            return;
+        }
+        uint64_t client_generation = 0;
+        std::map<int, ClientSessionState>::const_iterator sit = entry->client_sessions.find(client_id);
+        if (sit != entry->client_sessions.end()) client_generation = sit->second.generation;
+        if (!enqueueWorkerInvoke(service_name, entry, service, msg.getSequence(), method_id,
+                                 request, client_id, client_generation, transport_label, true)) {
+            OMNI_LOG_WARN(LOG_TAG,
+                          "invoke_rejected_busy service=%s client=%d seq=%u transport=%s",
+                          service_name.c_str(), client_id, msg.getSequence(), transport_label);
+            InvokeDispatchResult busy;
+            busy.status = InvokeDispatchStatus::INVOKE_FAILED;
+            busy.error_code = static_cast<int>(ErrorCode::ERR_BUSY);
+            if (isEntryAlive(service_name, entry)) {
+                sendInvokeResultReply(service_name, entry, client_id, msg.getSequence(), busy);
+            }
+        }
+        return;
+    }
+
     InvokeDispatchResult result = dispatchLocalInvoke(service, msg, transport_label,
                                                       service_name.c_str());
 
     // dispatchLocalInvoke 内执行用户 onInvoke，回调可能 unregisterService → delete entry。
     // 返回后必须重新判活，避免访问已释放的 entry 字段。
     if (!isEntryAlive(service_name, entry)) return;
-
-    Message reply = (result.status == InvokeDispatchStatus::SUCCESS)
-        ? makeInvokeSuccessReply(msg.getSequence(), result.response)
-        : makeInvokeErrorReply(msg.getSequence(),
-                               static_cast<ErrorCode>(result.error_code));
-    emitDiagHook(entry, DIAG_EVENT_RESPONSE, reply);
-    // emitDiagHook 可能经话题分发执行用户回调并注销服务（约束 1）
-    if (!isEntryAlive(service_name, entry)) return;
-    std::map<int, IMessageConnection*>::iterator tit = entry->clients.find(client_id);
-    IMessageConnection* transport = (tit != entry->clients.end()) ? tit->second : NULL;
-    if (transport && !sendOnFd(transport, reply)) {
-        OMNI_LOG_WARN(LOG_TAG, "invoke_reply_send_failed service=%s client=%d seq=%u status=%d",
-                      service_name.c_str(), client_id, msg.getSequence(), result.error_code);
-    }
+    sendInvokeResultReply(service_name, entry, client_id, msg.getSequence(), result);
 }
 
 void OmniRuntime::Impl::onInvokeOneWayRequest(const std::string& service_name,
@@ -499,6 +537,30 @@ void OmniRuntime::Impl::onInvokeOneWayRequest(const std::string& service_name,
     service = entry->service;
     if (!service) return;
 
+    if (service_executor_) {
+        uint32_t method_id = 0;
+        Buffer request;
+        bool need_handler = false;
+        InvokeDispatchResult prepared = prepareLocalInvoke(
+            service, msg, transport_label, service_name.c_str(),
+            method_id, request, need_handler);
+        if (!isEntryAlive(service_name, entry)) return;
+        if (!need_handler) {
+            if (prepared.status == InvokeDispatchStatus::IDL_MISMATCH) {
+                OMNI_LOG_ERROR(LOG_TAG,
+                               "oneway_idl_mismatch service=%s method=0x%08x err=%d message discarded",
+                               service_name.c_str(), method_id, prepared.error_code);
+            }
+            return;
+        }
+        if (!enqueueWorkerInvoke(service_name, entry, service, msg.getSequence(), method_id,
+                                 request, -1, 0, transport_label, false)) {
+            OMNI_LOG_WARN(LOG_TAG, "oneway_rejected_busy service=%s seq=%u transport=%s",
+                          service_name.c_str(), msg.getSequence(), transport_label);
+        }
+        return;
+    }
+
     InvokeDispatchResult result = dispatchLocalInvoke(service, msg, transport_label,
                                                       service_name.c_str());
     if (result.status == InvokeDispatchStatus::IDL_MISMATCH) {
@@ -511,19 +573,26 @@ void OmniRuntime::Impl::onInvokeOneWayRequest(const std::string& service_name,
     }
 }
 
-InvokeDispatchResult OmniRuntime::Impl::dispatchLocalInvoke(Service* service, const Message& msg,
+InvokeDispatchResult OmniRuntime::Impl::prepareLocalInvoke(Service* service,
+                                                            const Message& msg,
                                                             const char* transport_label,
-                                                            const char* service_name) {
+                                                            const char* service_name,
+                                                            uint32_t& method_id,
+                                                            Buffer& request,
+                                                            bool& need_handler) {
+    need_handler = false;
+    InvokeDispatchResult result;
+    result.status = InvokeDispatchStatus::DECODE_FAILED;
+    result.error_code = 0;
+
     uint32_t interface_id = 0;
     uint32_t client_idl_hash = 0;
-    uint32_t method_id = 0;
-    Buffer request;
+    method_id = 0;
     if (!decodeInvokePayload(msg, interface_id, client_idl_hash, method_id, request)) {
         OMNI_LOG_WARN(LOG_TAG,
                       "malformed_invoke_payload service=%s transport=%s seq=%u err=%d",
                       service_name, transport_label, msg.getSequence(),
                       static_cast<int>(ErrorCode::ERR_DESERIALIZE));
-        InvokeDispatchResult result;
         result.status = InvokeDispatchStatus::DECODE_FAILED;
         result.error_code = static_cast<int>(ErrorCode::ERR_DESERIALIZE);
         return result;
@@ -532,9 +601,6 @@ InvokeDispatchResult OmniRuntime::Impl::dispatchLocalInvoke(Service* service, co
     if (interface_id == OMNI_DIAG_IFACE_ID) {
         return dispatchDiagInvoke(service_name, request);
     }
-
-    InvokeDispatchResult result;
-    result.error_code = 0;
 
     if (service->interfaceInfo().interface_id != interface_id) {
         result.status = InvokeDispatchStatus::INTERFACE_MISMATCH;
@@ -566,19 +632,151 @@ InvokeDispatchResult OmniRuntime::Impl::dispatchLocalInvoke(Service* service, co
         }
     }
 
-    int invoke_status = service->onInvoke(method_id, request, result.response);
+    need_handler = true;
+    result.status = InvokeDispatchStatus::SUCCESS;
+    return result;
+}
+
+InvokeDispatchResult OmniRuntime::Impl::executeLocalInvoke(Service* service,
+                                                            uint32_t method_id,
+                                                            const Buffer& request,
+                                                            const char* transport_label,
+                                                            const char* service_name,
+                                                            uint32_t seq) {
+    InvokeDispatchResult result;
+    result.error_code = 0;
+    int invoke_status = 0;
+    try {
+        invoke_status = service->onInvoke(method_id, request, result.response);
+    } catch (...) {
+        OMNI_LOG_ERROR(LOG_TAG,
+                       "invoke_exception service=%s transport=%s seq=%u method=0x%08x",
+                       service_name, transport_label, seq, method_id);
+        invoke_status = static_cast<int>(ErrorCode::ERR_INTERNAL);
+    }
     if (invoke_status != 0) {
         OMNI_LOG_WARN(LOG_TAG,
                       "invoke_failed service=%s transport=%s seq=%u method=0x%08x err=%d",
-                      service_name, transport_label, msg.getSequence(), method_id,
+                      service_name, transport_label, seq, method_id,
                       invoke_status);
         result.status = InvokeDispatchStatus::INVOKE_FAILED;
         result.error_code = invoke_status;
         return result;
     }
-
     result.status = InvokeDispatchStatus::SUCCESS;
     return result;
+}
+
+InvokeDispatchResult OmniRuntime::Impl::dispatchLocalInvoke(Service* service, const Message& msg,
+                                                            const char* transport_label,
+                                                            const char* service_name) {
+    uint32_t method_id = 0;
+    Buffer request;
+    bool need_handler = false;
+    InvokeDispatchResult prepared = prepareLocalInvoke(
+        service, msg, transport_label, service_name, method_id, request, need_handler);
+    if (!need_handler) return prepared;
+    return executeLocalInvoke(service, method_id, request, transport_label,
+                              service_name, msg.getSequence());
+}
+
+bool OmniRuntime::Impl::submitWorkerJob(const std::string& name,
+                                        const std::shared_ptr<WorkerInvokeJob>& job) {
+    if (!service_executor_ || !job) return false;
+    try {
+        std::function<void()> task = [this, job]() { this->runWorkerInvoke(job); };
+        return service_executor_->submit(task);
+    } catch (...) {
+        OMNI_LOG_ERROR(LOG_TAG, "worker_job_wrap_failed service=%s", name.c_str());
+        return false;
+    }
+}
+
+bool OmniRuntime::Impl::enqueueWorkerInvoke(const std::string& name, LocalServiceEntry* entry,
+                                            Service* service, uint32_t sequence,
+                                            uint32_t method_id, Buffer& request,
+                                            int client_id, uint64_t client_generation,
+                                            const char* transport, bool expect_reply) {
+    if (!service_executor_ || !entry || !service) return false;
+
+    std::shared_ptr<WorkerInvokeJob> job(new (std::nothrow) WorkerInvokeJob());
+    if (!job) return false;
+    job->service_name = name;
+    job->service = service;
+    job->entry = entry;
+    job->sequence = sequence;
+    job->method_id = method_id;
+    job->client_id = client_id;
+    job->client_generation = client_generation;
+    job->expect_reply = expect_reply;
+    job->transport_label = transport ? transport : "";
+    job->request = std::move(request);
+
+    if (!submitWorkerJob(name, job)) {
+        return false;
+    }
+    // 回调并发执行；计数用于阻止注销/销毁在途回调引用的 Service（owner 线程访问）。
+    entry->worker_callbacks++;
+    return true;
+}
+
+void OmniRuntime::Impl::runWorkerInvoke(const std::shared_ptr<WorkerInvokeJob>& job) {
+    if (!job || !job->service) return;
+    InvokeDispatchResult result = executeLocalInvoke(
+        job->service, job->method_id, job->request, job->transport_label.c_str(),
+        job->service_name.c_str(), job->sequence);
+    job->status = result.status;
+    job->error_code = result.error_code;
+    job->response = std::move(result.response);
+
+    bool posted = false;
+    try {
+        if (loop_) {
+            posted = loop_->postInternal([this, job]() { this->onWorkerInvokeDone(job); });
+        }
+    } catch (...) {
+        posted = false;
+    }
+    if (!posted) {
+        OMNI_LOG_WARN(LOG_TAG, "worker_completion_dropped service=%s seq=%u",
+                      job->service_name.c_str(), job->sequence);
+    }
+}
+
+void OmniRuntime::Impl::onWorkerInvokeDone(const std::shared_ptr<WorkerInvokeJob>& job) {
+    if (!job) return;
+    std::map<std::string, LocalServiceEntry*>::iterator eit =
+        local_services_.find(job->service_name);
+    if (eit == local_services_.end() || eit->second != job->entry) return;
+    LocalServiceEntry* entry = eit->second;
+    if (entry->worker_callbacks > 0) entry->worker_callbacks--;
+
+    InvokeDispatchResult result;
+    result.status = job->status;
+    result.error_code = job->error_code;
+    result.response = std::move(job->response);
+
+    if (job->expect_reply) {
+        bool generation_ok = false;
+        std::map<int, ClientSessionState>::const_iterator cs =
+            entry->client_sessions.find(job->client_id);
+        if (cs != entry->client_sessions.end()
+            && cs->second.generation == job->client_generation) {
+            generation_ok = true;
+        }
+        if (generation_ok) {
+            sendInvokeResultReply(job->service_name, entry, job->client_id,
+                                  job->sequence, result);
+        } else {
+            OMNI_LOG_WARN(LOG_TAG,
+                          "invoke_reply_dropped_client_gone service=%s client=%d seq=%u",
+                          job->service_name.c_str(), job->client_id, job->sequence);
+        }
+    } else if (result.status == InvokeDispatchStatus::IDL_MISMATCH) {
+        OMNI_LOG_ERROR(LOG_TAG,
+                       "oneway_idl_mismatch service=%s seq=%u err=%d message discarded",
+                       job->service_name.c_str(), job->sequence, result.error_code);
+    }
 }
 
 InvokeDispatchResult OmniRuntime::Impl::dispatchDiagInvoke(const char* service_name,

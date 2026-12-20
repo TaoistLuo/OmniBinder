@@ -181,6 +181,10 @@ void OmniRuntime::setHeartbeatPolicy(uint32_t interval_ms, uint32_t timeout_ms) 
     impl_->setHeartbeatPolicy(interval_ms, timeout_ms);
 }
 void OmniRuntime::setDefaultTimeout(uint32_t ms) { impl_->setDefaultTimeout(ms); }
+void OmniRuntime::setWorkerThreads(uint32_t threads) { impl_->setWorkerThreads(threads); }
+void OmniRuntime::setWorkerQueueLimit(uint32_t waiting_limit) {
+    impl_->setWorkerQueueLimit(waiting_limit);
+}
 void OmniRuntime::setReplySendTimeout(uint32_t ms) { impl_->setReplySendTimeout(ms); }
 void OmniRuntime::setHostId(const std::string& host_id) { impl_->setHostId(host_id); }
 std::string OmniRuntime::hostId() const { return impl_->hostId(); }
@@ -229,6 +233,9 @@ OmniRuntime::Impl::Impl()
     , conn_mgr_(NULL)
     , publish_epoch_counter_(0)
     , register_host_()
+    , worker_threads_(0)
+    , worker_queue_limit_(DEFAULT_WORKER_QUEUE_LIMIT)
+    , service_executor_()
     , next_watch_id_(1)
     , reply_send_timeout_ms_(DEFAULT_REPLY_SEND_TIMEOUT)
     , proxy_retry_timer_id_(0)
@@ -249,9 +256,16 @@ void OmniRuntime::Impl::shutdownInternal() {
     }
     shutdown_done_ = true;
 
+    // stop() 已关闭内部投递入口；先排空关闭前已接受、仍在内部队列中的
+    // worker completion / worker 回调内发起的 runtime API，避免正在等待 owner 的
+    // worker 在下面 join 时永久阻塞。
     if (loop_) {
         loop_->pollOnce(0);
     }
+
+    // 回收固定 worker 池：停止后不再有回调访问 Service/Impl；
+    // 等待正在执行的用户回调返回（不可强杀，卡死回调会使 stop 等待，需进程兜底）。
+    stopServiceExecutor();
 
     if (loop_ && heartbeat_timer_id_ > 0) {
         loop_->cancelTimer(heartbeat_timer_id_);
@@ -498,6 +512,11 @@ int OmniRuntime::Impl::start(int poll_timeout_ms, const LoopTickCallback& on_tic
             return static_cast<int>(ErrorCode::ERR_ALREADY_RUNNING);
         }
 
+        if (!startServiceExecutor()) {
+            loop_driver_active_ = false;
+            return static_cast<int>(ErrorCode::ERR_INTERNAL);
+        }
+
         running_ = true;
         loop_alive_ = true;
         start_owned_ = true;
@@ -570,6 +589,30 @@ void OmniRuntime::Impl::ensureProxyRetryTimerInternal() {
     proxy_retry_timer_id_ = loop_->addTimer(1000, [this]() {
         this->connectDeclaredProxiesInternal();
     }, true);
+}
+
+bool OmniRuntime::Impl::startServiceExecutor() {
+    if (worker_threads_ == 0 || service_executor_) return true;
+    std::unique_ptr<ServiceExecutor> executor(new (std::nothrow) ServiceExecutor());
+    if (!executor) return false;
+    if (!executor->start(worker_threads_, worker_queue_limit_)) {
+        OMNI_LOG_ERROR(LOG_TAG, "Failed to start %u service worker threads (queue=%u)",
+                       static_cast<unsigned>(worker_threads_),
+                       static_cast<unsigned>(worker_queue_limit_));
+        return false;
+    }
+    service_executor_ = std::move(executor);
+    OMNI_LOG_INFO(LOG_TAG, "Service worker pool started: threads=%u queue_limit=%u",
+                  static_cast<unsigned>(worker_threads_),
+                  static_cast<unsigned>(worker_queue_limit_));
+    return true;
+}
+
+void OmniRuntime::Impl::stopServiceExecutor() {
+    if (service_executor_) {
+        service_executor_->stop();
+        service_executor_.reset();
+    }
 }
 
 void OmniRuntime::Impl::stop() {

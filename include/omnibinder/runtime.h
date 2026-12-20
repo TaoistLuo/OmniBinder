@@ -560,6 +560,27 @@ public:
      * @param[in]  ms 超时时间（毫秒） */
     void setDefaultTimeout(uint32_t ms);
 
+    /* @brief 设置共享 RPC 回调 worker 线程数（固定大小，不动态扩容）
+     * @param[in]  threads worker 线程数；0 表示保持内联 owner 线程执行（默认）
+     * @note   必须在 start() 之前调用；start() 之后调用会被忽略。
+     *         线程数 > 0 时，所有本地服务的 onInvoke / onInvokeOneWay 回调进入固定
+     *         N 线程共享池执行，owner event-loop 继续处理 I/O、控制面、心跳、timer、
+     *         重连与响应发送。
+     *         按主流 RPC 语义，RPC 回调完全并发：同一服务、同一方法也可能同时执行，
+     *         业务实现者必须自行保证回调线程安全（强约束）。回调内可通过生成 Proxy
+     *         同步调用其他服务/方法（如 A.a -> B.a -> A.b）；同步等待占用当前 worker，
+     *         嵌套链路需要足够的 worker 数量，同一入口同步循环调用仍禁止。
+     *         所有 RPC 回调共享一个全局有界队列；满了返回 ERR_BUSY，不临时创建线程。 */
+    void setWorkerThreads(uint32_t threads);
+
+    /* @brief 设置共享 worker 全局等待队列长度（不包含正在执行的任务）
+     * @param[in]  waiting_limit 允许排队等待的回调数；默认 DEFAULT_WORKER_QUEUE_LIMIT(64)，
+     *                           0 表示不排队（最多同时 N 个任务执行，超出返回 ERR_BUSY）
+     * @note   必须在 start() 之前调用；仅影响启用 worker 时的入站 RPC。
+     *         全局最多 N + waiting_limit 个在途 RPC 回调；队列满时带响应 RPC 返回
+     *         ERR_BUSY，one-way 丢弃并记录日志。 */
+    void setWorkerQueueLimit(uint32_t waiting_limit);
+
     /* @brief 设置服务端 RPC 回复发送的专用超时预算
      * @param[in]  ms 发送超时（毫秒），0 表示仅尝试一次（不等待）
      * @note   该预算独立于 setDefaultTimeout。服务端回复需要同步写回客户端，

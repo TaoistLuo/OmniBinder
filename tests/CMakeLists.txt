@@ -210,6 +210,24 @@ add_test(NAME test_multi_file_package COMMAND test_multi_file_package
          WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 set_tests_properties(test_multi_file_package PROPERTIES TIMEOUT 60 RESOURCE_LOCK sm_port_lock)
 
+# 固定共享服务 worker 线程池集成测试
+add_executable(test_service_worker_pool test_service_worker_pool.cpp)
+target_link_libraries(test_service_worker_pool PRIVATE omnibinder_static gtest gtest_main)
+add_dependencies(test_service_worker_pool service_manager)
+omnic_generate(
+    TARGET test_service_worker_pool
+    LANGUAGE cpp
+    FILES
+        ${CMAKE_CURRENT_SOURCE_DIR}/multi_file_package/common_types.bidl
+        ${CMAKE_CURRENT_SOURCE_DIR}/multi_file_package/sensor_service.bidl
+        ${CMAKE_CURRENT_SOURCE_DIR}/multi_file_package/control_service.bidl
+        ${CMAKE_CURRENT_SOURCE_DIR}/multi_file_package/demo_mf.bidl
+    OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/worker_generated
+)
+add_test(NAME test_service_worker_pool COMMAND test_service_worker_pool
+         WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+set_tests_properties(test_service_worker_pool PROPERTIES TIMEOUT 60 RESOURCE_LOCK sm_port_lock)
+
 # ============================================================
 # 集成测试 — 依赖 POSIX fork() 的测试，仅 Linux 编译
 # ============================================================

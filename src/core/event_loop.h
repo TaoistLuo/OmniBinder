@@ -159,6 +159,16 @@ public:
      */
     bool post(const Functor& func);
 
+    /*
+     * @brief  投递框架内部完成回调（与用户 post 队列隔离）
+     * @param[in] func 内部回调
+     * @return true 已入队；false 事件循环已 stop
+     * @note   内部完成回调在 owner reply wait（pollOnceWithoutFunctors）期间也执行，
+     *         用于 worker 回包等框架必须推进的内部工作；用户 Functor 仍未执行，
+     *         保持原有 reply-wait 语义不变。
+     */
+    bool postInternal(const Functor& func);
+
 private:
     /*
      * @brief  fd 信息
@@ -196,6 +206,7 @@ private:
      * @brief  执行所有待处理的投递回调
      */
     void processPendingFunctors();
+    void processPendingInternalFunctors();
 
     void pollOnceInternal(int timeout_ms, bool process_functors);
 
@@ -234,6 +245,7 @@ private:
     // 投递队列（线程安全）
     std::mutex                  pending_mutex_;
     std::vector<Functor>        pending_functors_;
+    std::vector<Functor>        internal_functors_;
     // 投递队列是否已随 stop 关闭。由 pending_mutex_ 保护，且必须先于
     // running_=false 置位：run() 退出后的最终排空发生在关闭之后，
     // 关闭前入队的 functor 必被排空，关闭后被 post 拒绝，杜绝"投递丢失"。
@@ -242,6 +254,8 @@ private:
     // 上一次 poll 以 process_functors=false 消费了唤醒、但未执行 functor 时置位。
     // 使下一次 pollOnce(true) 优先补处理，避免"唤醒丢失"导致投递线程等待超时/永久挂起。
     bool                        functor_wakeup_pending_;
+    // 内部完成队列快速路径标记：无内部任务时 busy-spin 轮询不加锁
+    std::atomic<bool>           internal_pending_;
 };
 
 } // namespace omnibinder

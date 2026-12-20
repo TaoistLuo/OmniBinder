@@ -797,6 +797,15 @@ void omni_runtime_set_default_timeout(omni_runtime_t* runtime, uint32_t timeout_
     if (runtime) runtime->runtime.setDefaultTimeout(timeout_ms);
 }
 
+void omni_runtime_set_worker_threads(omni_runtime_t* runtime, uint32_t threads) {
+    if (runtime) runtime->runtime.setWorkerThreads(threads);
+}
+
+void omni_runtime_set_worker_queue_limit(omni_runtime_t* runtime,
+                                         uint32_t waiting_limit) {
+    if (runtime) runtime->runtime.setWorkerQueueLimit(waiting_limit);
+}
+
 void omni_runtime_set_host_id(omni_runtime_t* runtime, const char* host_id) {
     if (runtime) {
         runtime->runtime.setHostId(host_id ? host_id : "");

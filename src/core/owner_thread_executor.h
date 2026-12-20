@@ -155,7 +155,8 @@ public:
     template<typename F>
     typename std::enable_if<!std::is_void<typename std::result_of<F()>::type>::value,
                             bool>::type
-    tryInvokeOnOwner(F func, typename std::result_of<F()>::type& out) {
+    tryInvokeOnOwner(F func, typename std::result_of<F()>::type& out,
+                     bool internal_post = false) {
         typedef typename std::result_of<F()>::type Result;
         if (loop_ == NULL || !hasOwnerThread() || isOwnerThread()) {
             out = func();
@@ -164,9 +165,17 @@ public:
 
         std::shared_ptr< SyncCallState<Result> > state =
             std::make_shared< SyncCallState<Result> >(spin_wait_.load());
-        if (!loop_->post([func, state]() {
+        bool posted = false;
+        if (internal_post) {
+            posted = loop_->postInternal([func, state]() {
                 state->completeSuccess(func());
-            })) {
+            });
+        } else {
+            posted = loop_->post([func, state]() {
+                state->completeSuccess(func());
+            });
+        }
+        if (!posted) {
             return false;
         }
         out = state->wait();
@@ -176,7 +185,7 @@ public:
     template<typename F>
     typename std::enable_if<std::is_void<typename std::result_of<F()>::type>::value,
                             bool>::type
-    tryInvokeOnOwner(F func) {
+    tryInvokeOnOwner(F func, bool internal_post = false) {
         if (loop_ == NULL || !hasOwnerThread() || isOwnerThread()) {
             func();
             return true;
@@ -184,10 +193,19 @@ public:
 
         std::shared_ptr< SyncCallState<void> > state =
             std::make_shared< SyncCallState<void> >(spin_wait_.load());
-        if (!loop_->post([func, state]() {
+        bool posted = false;
+        if (internal_post) {
+            posted = loop_->postInternal([func, state]() {
                 func();
                 state->completeSuccess();
-            })) {
+            });
+        } else {
+            posted = loop_->post([func, state]() {
+                func();
+                state->completeSuccess();
+            });
+        }
+        if (!posted) {
             return false;
         }
 

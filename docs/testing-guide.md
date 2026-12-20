@@ -79,6 +79,7 @@ ctest --test-dir build -N
 - `test_shm_transport`
 - `test_idl_compiler`
 - `test_multi_file_package`
+- `test_service_worker_pool`
 - `test_omni_cli_type_codec`
 - `test_c_api`
 - `test_soak_runner`
@@ -230,6 +231,23 @@ ctest --test-dir build --output-on-failure -R test_shm_transport
 
 ```bash
 ctest --test-dir build --output-on-failure -R test_idl_compiler
+```
+
+### 4.9.1 `test_service_worker_pool`
+
+用途：
+
+- 验证固定共享 worker 线程池下慢 RPC 不阻塞其它服务；
+- 验证主流 RPC 式完全并发回调：同一服务同一方法可同时执行，实现者负责线程安全；
+- 验证回调内同步跨服务/跨方法调用 `A.a -> B.a -> A.b`（含同一 runtime 本地 Proxy 与 worker 内同步 API 内部投递）；
+- 验证全局在途队列上限与 `ERR_BUSY` 背压；
+- 验证 one-way 回调移出 owner、存在在途/排队回调时注销返回 `ERR_BUSY`、`stop()` 等待执行中的回调完成；
+- 覆盖 C++ API 与生成 Proxy 的端到端路径；C API 配置封装由公共头/库编译覆盖。
+
+推荐运行：
+
+```bash
+ctest --test-dir build --output-on-failure -R test_service_worker_pool
 ```
 
 ### 4.10 `test_omni_cli_type_codec`

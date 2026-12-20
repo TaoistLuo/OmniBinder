@@ -3,5 +3,6 @@ package demomf;
 import "common_types.bidl";
 
 service ControlService {
-    void ResetSensor(int32 sensor_id);
+    void   ResetSensor(int32 sensor_id);
+    Status ResetSensorAndReport(int32 sensor_id);
 }

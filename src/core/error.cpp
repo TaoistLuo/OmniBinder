@@ -45,6 +45,7 @@ const char* errorCodeToString(ErrorCode code) {
     case ErrorCode::ERR_DESERIALIZE:         return "Deserialize error";
     case ErrorCode::ERR_BUFFER_OVERFLOW:     return "Buffer overflow";
     case ErrorCode::ERR_BUFFER_UNDERFLOW:    return "Buffer underflow";
+    case ErrorCode::ERR_BUSY:                return "Busy";
     default:                                 return "Unknown error code";
     }
 }

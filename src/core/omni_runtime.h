@@ -45,6 +45,7 @@
 #include "core/sm_control_channel.h"
 #include "core/rpc_runtime.h"
 #include "core/topic_runtime.h"
+#include "core/service_executor.h"
 #include "platform/platform.h"
 
 #include <string>
@@ -185,6 +186,8 @@ public:
     void setHeartbeatPolicy(uint32_t interval_ms, uint32_t timeout_ms);
     void setDefaultTimeout(uint32_t ms);
     void setReplySendTimeout(uint32_t ms);
+    void setWorkerThreads(uint32_t threads);
+    void setWorkerQueueLimit(uint32_t waiting_limit);
     void setHostId(const std::string& host_id);
     std::string hostId() const;
     void setRuntimeId(const std::string& runtime_id);
@@ -198,6 +201,8 @@ private:
     int unregisterServiceInternal(Service* service);
     int beginRuntimeInternal();
     void shutdownInternal();
+    bool startServiceExecutor();
+    void stopServiceExecutor();
     int activateDeclaredServices();
     int connectControlPlaneInternal();
     bool isTransientSmError(int error) const;
@@ -338,12 +343,30 @@ private:
                                   const std::string& host_id, const std::string& instance_id);
     InvokeDispatchResult dispatchLocalInvoke(Service* service, const Message& msg,
                                               const char* transport, const char* svc_name);
+    InvokeDispatchResult prepareLocalInvoke(Service* service, const Message& msg,
+                                             const char* transport, const char* svc_name,
+                                             uint32_t& method_id, Buffer& request,
+                                             bool& need_handler);
+    InvokeDispatchResult executeLocalInvoke(Service* service, uint32_t method_id,
+                                            const Buffer& request, const char* transport,
+                                            const char* service_name, uint32_t seq);
     InvokeDispatchResult dispatchDiagInvoke(const char* service_name,
                                             const Buffer& request);
     void onInvokeRequest(const std::string& name, int client_id, const Message& msg,
                           const char* transport);
     void onInvokeOneWayRequest(const std::string& name, const Message& msg,
                                 const char* transport);
+    bool enqueueWorkerInvoke(const std::string& name, LocalServiceEntry* entry,
+                              Service* service, uint32_t sequence, uint32_t method_id,
+                              Buffer& request, int client_id, uint64_t client_generation,
+                              const char* transport, bool expect_reply);
+    bool submitWorkerJob(const std::string& name,
+                         const std::shared_ptr<WorkerInvokeJob>& job);
+    void runWorkerInvoke(const std::shared_ptr<WorkerInvokeJob>& job);
+    void onWorkerInvokeDone(const std::shared_ptr<WorkerInvokeJob>& job);
+    void sendInvokeResultReply(const std::string& name, LocalServiceEntry* entry,
+                               int client_id, uint32_t sequence,
+                               const InvokeDispatchResult& result);
 
     // ============================================================
     // 数据面直连 — ConnectionManager 回调 / 消息发送
@@ -527,6 +550,10 @@ private:
     std::map<std::string, TopicPublishState> topic_publishes_;
     uint64_t            publish_epoch_counter_;
     std::string         register_host_;
+    // 固定共享 worker 参数与执行器（仅 start/shutdown/owner 调度访问）
+    uint32_t            worker_threads_;
+    uint32_t            worker_queue_limit_;
+    std::unique_ptr<ServiceExecutor> service_executor_;
     std::map<std::string, ServiceState>          services_;
     // makeServiceIdentityKey(identity) -> 实例级死亡订阅
     std::map<uint64_t, ServiceWatchSubscription> service_watches_;
@@ -580,7 +607,7 @@ OmniRuntime::Impl::callSerialized(F func) {
     }
 
     int out = 0;
-    if (owner_executor_.tryInvokeOnOwner(func, out)) {
+    if (owner_executor_.tryInvokeOnOwner(func, out, isServiceCallbackThread())) {
         return out;
     }
     OMNI_LOG_WARN("OmniRuntime", "callSerialized post rejected: event-loop stopped");
@@ -607,7 +634,7 @@ OmniRuntime::Impl::callSerialized(F func) {
         return;
     }
 
-    if (!owner_executor_.tryInvokeOnOwner(func)) {
+    if (!owner_executor_.tryInvokeOnOwner(func, isServiceCallbackThread())) {
         OMNI_LOG_WARN("OmniRuntime", "callSerialized post rejected: event-loop stopped");
     }
 }
