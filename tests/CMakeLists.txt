@@ -192,6 +192,24 @@ add_dependencies(test_heartbeat_reconnect service_manager)
 add_test(NAME test_heartbeat_reconnect COMMAND test_heartbeat_reconnect WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 set_tests_properties(test_heartbeat_reconnect PROPERTIES TIMEOUT 120)
 
+# 多文件同 package IDL：按包分组生成代码并在同一 runtime 注册两个服务
+add_executable(test_multi_file_package test_multi_file_package.cpp)
+target_link_libraries(test_multi_file_package PRIVATE omnibinder_static gtest gtest_main)
+add_dependencies(test_multi_file_package service_manager)
+omnic_generate(
+    TARGET test_multi_file_package
+    LANGUAGE all
+    FILES
+        ${CMAKE_CURRENT_SOURCE_DIR}/multi_file_package/common_types.bidl
+        ${CMAKE_CURRENT_SOURCE_DIR}/multi_file_package/sensor_service.bidl
+        ${CMAKE_CURRENT_SOURCE_DIR}/multi_file_package/control_service.bidl
+        ${CMAKE_CURRENT_SOURCE_DIR}/multi_file_package/demo_mf.bidl
+    OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/multi_file_generated
+)
+add_test(NAME test_multi_file_package COMMAND test_multi_file_package
+         WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+set_tests_properties(test_multi_file_package PROPERTIES TIMEOUT 60 RESOURCE_LOCK sm_port_lock)
+
 # ============================================================
 # 集成测试 — 依赖 POSIX fork() 的测试，仅 Linux 编译
 # ============================================================

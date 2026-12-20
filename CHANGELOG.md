@@ -2,6 +2,22 @@
 
 OmniBinder 版本变更记录。版本号遵循语义化版本；协议版本独立标识线协议兼容性。
 
+## Unreleased
+
+### Added
+
+- **IDL 支持多文件共用同一 package**：`package` 作为逻辑作用域可由多个 `.bidl` 文件片段组成；同包文件之间可 `import` 定义文件，同包 import 不创建新命名空间，类型仍以短名引用。
+- 编译器 `omni-idlc` 支持一个或多个输入文件、同包 AST 合并、`--no-import-generation` 与 `--output-basename=<name>`；多文件包统一生成一份 `<package>.bidl.h/.cpp`（C 为 `<package>.bidl_c.h/.c`），单文件包保持原输出名。
+- 语义校验增加文件级 import 可见性：同包跨文件引用类型/发布 topic 但未 import 定义文件时报错并指出文件；跨文件重复声明报错并列出冲突来源文件。
+- `omnic_generate()` 在 CMake 配置期按 `package` 分组，同包多文件只调用一次生成器；要求 `FILES` 显式列出所有包文件，避免依赖隐式生成。
+- 新增多文件同包解析、校验、代码生成、可执行程序与下游 CMake 构建测试。
+
+### 验证
+
+- 多文件同 package IDL 覆盖：import 闭包合并、未 import 同包定义报错、跨文件重复声明报错并列出文件、单文件/多文件输出命名、C/C++ 生成、CMake 分组与下游构建。
+- 同一个 `OmniRuntime` 注册包内两个不同名服务并由生成的 Proxy 调用成功的集成测试（`test_multi_file_package`）。
+- Release 全量 CTest、ASan/UBSan 与 TSan 定向回归通过（无 sanitizer 报告）。
+
 ## 2.0.0 - 2026-12-20
 
 ### 破坏性变更（升级前必读）

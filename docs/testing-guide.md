@@ -78,6 +78,7 @@ ctest --test-dir build -N
 - `test_topic_manager`
 - `test_shm_transport`
 - `test_idl_compiler`
+- `test_multi_file_package`
 - `test_omni_cli_type_codec`
 - `test_c_api`
 - `test_soak_runner`
@@ -218,6 +219,7 @@ ctest --test-dir build --output-on-failure -R test_shm_transport
 用途：
 
 - 验证 `omni-idlc` 的词法 / 语法 / AST 基础能力
+- 验证多文件同 package 的 import 闭包合并、文件级引用必须 import、跨文件重复声明诊断，以及多文件包生成一份包级代码及 CMake/可执行程序输出命名
 - 验证生成代码是否匹配当前显式错误处理契约：
   - `Buffer::writeXxx()` 返回 `bool`
   - Stub `onInvoke()` 返回 `int`

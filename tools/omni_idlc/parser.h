@@ -54,9 +54,18 @@ static const size_t IDLC_MAX_TYPE_NESTING = 64u;
  * @brief 跨文件共享的解析上下文
  */
 struct ParseContext {
-    /// 包名 → AST 映射（所有已加载的文件）
+    /// 包名 → 合并后的逻辑 AST（包含该包全部已加载文件片段）
     std::map<std::string, AstFile> loaded_packages;
-    
+
+    /// 规范化文件路径 → 该文件解析出的原始片段 AST（用于文件级 import 诊断）
+    std::map<std::string, AstFile> file_asts;
+
+    /// 包名 → 按加载顺序记录的文件规范路径列表
+    std::map<std::string, std::vector<std::string> > package_files;
+
+    /// 包名 → 生成代码输出基名（由调用方/omni-idlc 主程序计算）
+    std::map<std::string, std::string> package_output_basenames;
+
     /// 规范化路径 → 包名（防止重复加载同一文件）
     std::map<std::string, std::string> file_to_package;
     

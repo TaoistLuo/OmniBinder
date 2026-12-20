@@ -154,6 +154,7 @@ struct AstFile {
     std::string file_path;                  // 源文件路径
     std::vector<std::string> imports;       // import 路径列表
     std::vector<std::string> imported_packages; // 解析后的直接导入包列表
+    std::vector<std::string> imported_files;    // 解析后的直接导入文件规范路径
     std::vector<StructDef>  structs;
     std::vector<TopicDef>   topics;
     std::vector<ServiceDef> services;

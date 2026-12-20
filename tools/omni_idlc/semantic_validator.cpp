@@ -1,5 +1,6 @@
 #include "semantic_validator.h"
 
+#include <algorithm>
 #include <map>
 #include <set>
 #include <vector>
@@ -209,12 +210,203 @@ bool orderStructs(AstFile& ast, size_t& traversal, std::string& error) {
     return true;
 }
 
-bool validateFile(AstFile& ast, const std::map<std::string, AstFile>& packages,
-                  size_t& traversal, std::string& error) {
+std::string fileDisplayName(const std::string& path) {
+    size_t pos = path.find_last_of("/\\");
+    return pos == std::string::npos ? path : path.substr(pos + 1);
+}
+
+bool validateFileHeader(const AstFile& ast, std::string& error) {
     if (ast.package_declaration_count == 0 || ast.package_name.empty()) { error = ast.file_path + ": package declaration is required"; return false; }
     if (ast.package_declaration_count > 1) { error = ast.file_path + ": package may be declared only once"; return false; }
     if (!ast.package_before_imports_and_declarations) { error = ast.file_path + ": package must appear before imports and declarations"; return false; }
     if (!ast.imports_before_declarations) { error = ast.file_path + ": imports must appear before declarations"; return false; }
+    return true;
+}
+
+bool collectReachableFiles(const ParseContext& ctx, const std::string& file,
+                           std::set<std::string>& reachable, size_t& traversal,
+                           std::string& error) {
+    if (!reachable.insert(file).second) return true;
+    if (++traversal > IDLC_MAX_SEMANTIC_TRAVERSAL) { error = "semantic traversal limit exceeded"; return false; }
+    std::map<std::string, AstFile>::const_iterator it = ctx.file_asts.find(file);
+    if (it == ctx.file_asts.end()) return true;
+    for (size_t i = 0; i < it->second.imported_files.size(); ++i) {
+        if (!collectReachableFiles(ctx, it->second.imported_files[i], reachable,
+                                   traversal, error)) return false;
+    }
+    return true;
+}
+
+bool checkTypeImportVisibility(const TypeRef& type, const std::string& file_key,
+                               const std::string& file_package, const ParseContext& ctx,
+                               const std::map<std::string, std::string>& owners,
+                               const std::set<std::string>& reachable_files,
+                               const std::set<std::string>& reachable_packages,
+                               const std::string& where, std::string& error) {
+    if (type.isArray()) {
+        if (!type.element_type) return true;
+        return checkTypeImportVisibility(*type.element_type, file_key, file_package,
+                                         ctx, owners, reachable_files, reachable_packages,
+                                         where + " array element", error);
+    }
+    if (!type.isCustom()) return true;
+    const std::string target_package = type.package_name.empty() ? file_package
+                                                                  : type.package_name;
+    const std::string qualified = target_package + "." + type.custom_name;
+    std::map<std::string, std::string>::const_iterator owner = owners.find(qualified);
+    if (owner == owners.end()) return true;  // 未知/重复类型由包级声明校验负责报错
+    if (target_package == file_package) {
+        if (owner->second != file_key
+            && reachable_files.find(owner->second) == reachable_files.end()) {
+            error = "file '" + fileDisplayName(file_key) + "' " + where +
+                    " uses type '" + qualified + "' from '" +
+                    fileDisplayName(owner->second) + "' without importing it";
+            return false;
+        }
+    } else if (reachable_packages.find(target_package) == reachable_packages.end()) {
+        error = "file '" + fileDisplayName(file_key) + "' " + where +
+                " uses cross-package type '" + qualified + "' without importing package '" +
+                target_package + "'";
+        return false;
+    }
+    return true;
+}
+
+bool validateFileImportVisibility(const ParseContext& ctx, std::string& error) {
+    if (ctx.file_asts.empty()) return true;
+
+    // 记录每个声明所在的文件（同包重复声明已在包级校验中报错）
+    std::map<std::string, std::string> owners;
+    for (std::map<std::string, std::vector<std::string> >::const_iterator pit =
+             ctx.package_files.begin(); pit != ctx.package_files.end(); ++pit) {
+        for (size_t fi = 0; fi < pit->second.size(); ++fi) {
+            const std::string& file = pit->second[fi];
+            std::map<std::string, AstFile>::const_iterator fit = ctx.file_asts.find(file);
+            if (fit == ctx.file_asts.end()) continue;
+            const AstFile& fragment = fit->second;
+            const std::string& pkg = fragment.package_name;
+            for (size_t i = 0; i < fragment.structs.size(); ++i)
+                owners[pkg + "." + fragment.structs[i].name] = file;
+            for (size_t i = 0; i < fragment.topics.size(); ++i)
+                owners[pkg + "." + fragment.topics[i].name] = file;
+            for (size_t i = 0; i < fragment.services.size(); ++i)
+                owners[pkg + "." + fragment.services[i].name] = file;
+        }
+    }
+
+    size_t traversal = 0;
+    for (std::map<std::string, AstFile>::const_iterator fit = ctx.file_asts.begin();
+         fit != ctx.file_asts.end(); ++fit) {
+        const std::string& file_key = fit->first;
+        const AstFile& fragment = fit->second;
+        const std::string& file_package = fragment.package_name;
+        if (file_package.empty()) continue;
+
+        std::set<std::string> reachable_files;
+        if (!collectReachableFiles(ctx, file_key, reachable_files, traversal, error)) return false;
+        std::set<std::string> reachable_packages;
+        for (std::set<std::string>::const_iterator rit = reachable_files.begin();
+             rit != reachable_files.end(); ++rit) {
+            std::map<std::string, AstFile>::const_iterator rf = ctx.file_asts.find(*rit);
+            if (rf != ctx.file_asts.end() && !rf->second.package_name.empty())
+                reachable_packages.insert(rf->second.package_name);
+        }
+
+        // 该文件声明中引用的自定义类型 / publishes 引用必须在本文件或 import 闭包可见
+        for (size_t i = 0; i < fragment.structs.size(); ++i) {
+            const StructDef& st = fragment.structs[i];
+            for (size_t j = 0; j < st.fields.size(); ++j) {
+                if (!checkTypeImportVisibility(
+                        st.fields[j].type, file_key, file_package, ctx, owners,
+                        reachable_files, reachable_packages,
+                        "struct '" + st.name + "' field '" + st.fields[j].name + "'", error))
+                    return false;
+            }
+        }
+        for (size_t i = 0; i < fragment.topics.size(); ++i) {
+            const TopicDef& tp = fragment.topics[i];
+            for (size_t j = 0; j < tp.fields.size(); ++j) {
+                if (!checkTypeImportVisibility(
+                        tp.fields[j].type, file_key, file_package, ctx, owners,
+                        reachable_files, reachable_packages,
+                        "topic '" + tp.name + "' field '" + tp.fields[j].name + "'", error))
+                    return false;
+            }
+        }
+        for (size_t i = 0; i < fragment.services.size(); ++i) {
+            const ServiceDef& svc = fragment.services[i];
+            for (size_t j = 0; j < svc.methods.size(); ++j) {
+                const MethodDef& m = svc.methods[j];
+                const std::string where = "service '" + svc.name + "' method '" + m.name + "'";
+                if (!checkTypeImportVisibility(m.return_type, file_key, file_package, ctx,
+                                               owners, reachable_files, reachable_packages,
+                                               where + " return type", error)) return false;
+                if (m.has_param && !checkTypeImportVisibility(
+                        m.param.type, file_key, file_package, ctx, owners,
+                        reachable_files, reachable_packages,
+                        where + " parameter type", error)) return false;
+            }
+            for (size_t j = 0; j < svc.publishes.size(); ++j) {
+                const std::string qualified = file_package + "." + svc.publishes[j];
+                std::map<std::string, std::string>::const_iterator owner =
+                    owners.find(qualified);
+                if (owner != owners.end() && owner->second != file_key
+                    && reachable_files.find(owner->second) == reachable_files.end()) {
+                    error = "file '" + fileDisplayName(file_key) + "' service '" + svc.name +
+                            "' publishes topic '" + qualified + "' from '" +
+                            fileDisplayName(owner->second) + "' without importing it";
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+std::string annotateDuplicateDeclarationError(const std::string& error,
+                                              const ParseContext& ctx) {
+    const std::string marker = "duplicate declaration '";
+    size_t pos = error.find(marker);
+    if (pos == std::string::npos) return error;
+    size_t start = pos + marker.size();
+    size_t end = error.find('\'', start);
+    if (end == std::string::npos) return error;
+    const std::string qualified = error.substr(start, end - start);
+    size_t dot = qualified.rfind('.');
+    if (dot == std::string::npos) return error;
+    const std::string pkg = qualified.substr(0, dot);
+    const std::string name = qualified.substr(dot + 1);
+    std::vector<std::string> files;
+    for (std::map<std::string, AstFile>::const_iterator fit = ctx.file_asts.begin();
+         fit != ctx.file_asts.end(); ++fit) {
+        const AstFile& fragment = fit->second;
+        if (fragment.package_name != pkg) continue;
+        bool found = false;
+        for (size_t i = 0; i < fragment.structs.size(); ++i)
+            if (fragment.structs[i].name == name) found = true;
+        for (size_t i = 0; i < fragment.topics.size(); ++i)
+            if (fragment.topics[i].name == name) found = true;
+        for (size_t i = 0; i < fragment.services.size(); ++i)
+            if (fragment.services[i].name == name) found = true;
+        if (found) {
+            const std::string display = fileDisplayName(fit->first);
+            if (std::find(files.begin(), files.end(), display) == files.end())
+                files.push_back(display);
+        }
+    }
+    if (files.size() < 2) return error;
+    std::string suffix = " (defined in ";
+    for (size_t i = 0; i < files.size(); ++i) {
+        if (i > 0) suffix += ", ";
+        suffix += files[i];
+    }
+    suffix += ")";
+    return error + suffix;
+}
+
+bool validateFile(AstFile& ast, const std::map<std::string, AstFile>& packages,
+                  size_t& traversal, std::string& error, bool check_header = true) {
+    if (check_header && !validateFileHeader(ast, error)) return false;
 
     DeclarationMap declarations;
     if (!buildVisibleDeclarations(ast, packages, declarations, traversal, error)) return false;
@@ -294,18 +486,48 @@ bool validateCycles(const std::map<std::string, AstFile>& packages,
 
 bool validateSemantics(AstFile& root, ParseContext& context, std::string& error) {
     std::map<std::string, AstFile> working = context.loaded_packages;
-    if (!root.package_name.empty()) working[root.package_name] = root;
+    if (!root.package_name.empty() && working.find(root.package_name) == working.end()) {
+        working[root.package_name] = root;
+    }
     size_t traversal = 0;
-    for (std::map<std::string, AstFile>::iterator it = working.begin(); it != working.end(); ++it)
-        if (!validateFile(it->second, working, traversal, error)) return false;
+
+    if (!context.file_asts.empty()) {
+        // 逐文件检查 package/import 头部顺序；声明体在合并后的包 AST 上校验
+        for (std::map<std::string, AstFile>::const_iterator fit = context.file_asts.begin();
+             fit != context.file_asts.end(); ++fit) {
+            if (!validateFileHeader(fit->second, error)) return false;
+        }
+    } else {
+        // 手工构造上下文的兼容路径：没有文件级 AST 信息，按旧方式校验
+        for (std::map<std::string, AstFile>::iterator it = working.begin();
+             it != working.end(); ++it) {
+            if (!validateFile(it->second, working, traversal, error, true)) return false;
+        }
+    }
+
+    if (!context.file_asts.empty()) {
+        for (std::map<std::string, AstFile>::iterator it = working.begin();
+             it != working.end(); ++it) {
+            if (!validateFile(it->second, working, traversal, error, false)) {
+                error = annotateDuplicateDeclarationError(error, context);
+                return false;
+            }
+        }
+    }
     if (root.package_name.empty()) {
         AstFile root_copy = root;
-        if (!validateFile(root_copy, working, traversal, error)) return false;
+        if (!validateFile(root_copy, working, traversal, error, true)) return false;
     }
+
+    if (!validateFileImportVisibility(context, error)) return false;
     if (!validateCycles(working, traversal, error)) return false;
+
     context.loaded_packages.swap(working);
-    std::map<std::string, AstFile>::const_iterator validated = context.loaded_packages.find(root.package_name);
-    if (validated != context.loaded_packages.end()) root = validated->second;
+    if (!root.package_name.empty()) {
+        std::map<std::string, AstFile>::const_iterator validated =
+            context.loaded_packages.find(root.package_name);
+        if (validated != context.loaded_packages.end()) root = validated->second;
+    }
     return true;
 }
 

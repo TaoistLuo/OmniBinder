@@ -78,14 +78,62 @@ Generated code mapping:
 | `common.Point` | `common::Point` | `common_Point` |
 | `common.StatusResponse` | `common::StatusResponse` | `common_StatusResponse` |
 
-The generated headers automatically include imported headers.
+Generated headers automatically include the generated headers of imported packages, resolved by each package's output basename. Same-package fragments are merged into one output and do not include themselves.
 
-Rules and limitations:
+### 2.1.5 Rules and limitations
 
-- cyclic imports are not allowed
+- cyclic imports are not allowed (A imports B and B imports A; the same applies between same-package fragments)
 - the same imported file is only loaded once
-- package names must be unique across files
-- all imported files are also generated when compiling the main file
+- **one package may be split across multiple `.bidl` files**: files declaring the same `package` are fragments of one logical package with one shared scope and generated namespace
+- a file using a type declared in another file of the same package must explicitly `import` the defining file; a same-package import does not create a new package or namespace, so types are still referenced by their short name
+- the compiler only loads `explicit inputs + recursive import closure`; it **does not scan directories or auto-collect same-package files**
+- to generate a complete multi-file package, provide a package entry `.bidl` that imports every fragment, or explicitly list all files of the package in `omni-idlc` / `omnic_generate(FILES ...)`
+- by default all packages in the import closure of the input are generated; `--no-import-generation` restricts generation to explicitly listed packages (used by CMake, which requires all package files in `FILES`)
+- single-file packages keep `<file_basename>.h/.cpp`; multi-file packages generate one `<package>.bidl.h/.cpp` (C: `<package>.bidl_c.h/.c`); override with `--output-basename=<name>`
+
+### 2.1.6 Multi-file same-package example
+
+```idl
+// common_types.bidl
+package demo;
+struct SensorData { int32 sensor_id; float64 temperature; }
+```
+
+```idl
+// sensor_service.bidl
+package demo;
+import "common_types.bidl";
+service SensorService { SensorData GetLatestData(); }
+```
+
+```idl
+// control_service.bidl
+package demo;
+import "common_types.bidl";
+service ControlService { void ResetSensor(int32 sensor_id); }
+```
+
+```idl
+// demo.bidl: package entry explicitly imports every fragment
+package demo;
+import "common_types.bidl";
+import "sensor_service.bidl";
+import "control_service.bidl";
+```
+
+```bash
+omni-idlc --lang=cpp --output=generated idl/demo.bidl
+# generates generated/demo.bidl.h/.cpp in namespace demo with both services and all structs
+```
+
+Alternatively list all files of the package explicitly:
+
+```bash
+omni-idlc --lang=cpp --output=generated --no-import-generation \
+  idl/common_types.bidl idl/sensor_service.bidl idl/control_service.bidl
+```
+
+Using a same-package type without importing its defining file is a compile error that reports both the file and the missing import.
 
 ---
 
@@ -626,19 +674,32 @@ omni-idlc --lang=all --output=./generated sensor_service.bidl
 | `--lang=<cpp\|c\|all>` | target language | `cpp` |
 | `--output=<dir>` | output directory; it must already exist | current directory |
 | `--dep-file=<file>` | generate Makefile-style dependency file | disabled |
+| `--no-import-generation` | generate only packages with explicitly listed files | disabled (all import-closure packages generated) |
+| `--output-basename=<name>` | override the output basename (requires exactly one explicit package) | automatic single/multi-file rule |
+
+One or more `.bidl` files may be passed; multiple files of the same package are merged into one logical package for validation and a single generated code unit.
 
 ### 11.3 Generated files
 
 ```text
-Input: sensor_service.bidl
+Single-file package: sensor_service.bidl (the only file in its package)
 
 --lang=cpp:
   sensor_service.bidl.h
   sensor_service.bidl.cpp
-
 --lang=c:
   sensor_service.bidl_c.h
   sensor_service.bidl.c
+
+Multi-file package: package demo from common_types.bidl + sensor_service.bidl + control_service.bidl
+(compiled via a package entry importing all fragments, or all files listed explicitly)
+
+--lang=cpp:
+  demo.bidl.h
+  demo.bidl.cpp
+--lang=c:
+  demo.bidl_c.h
+  demo.bidl.c
 ```
 
 ### 11.4 CMake integration
@@ -660,9 +721,10 @@ target_link_libraries(my_service OmniBinder::omnibinder_static)
 
 The `omnic_generate` helper will:
 
-1. invoke `omni-idlc` automatically at build time
-2. add generated source files to the target
-3. add generated include directories to the target include path
+1. read each file's `package` declaration at configure time and group `FILES` by package
+2. invoke `omni-idlc` once per package with all same-package files (multi-file package output is `<package>.bidl.*`)
+3. pass `--no-import-generation`; therefore `FILES` must list every file of every package needed by the build (imports still validate cross-package dependencies and include paths)
+4. add generated source/header files and include directories to each target
 
 ---
 

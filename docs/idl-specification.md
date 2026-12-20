@@ -90,17 +90,71 @@ service MapService {
 | `common.Point` | `common::Point` | `common_Point` |
 | `common.StatusResponse` | `common::StatusResponse` | `common_StatusResponse` |
 
-生成的头文件会自动包含被导入文件的头文件：
+生成的头文件会自动包含被导入包的生成头文件（按该包的输出基名解析；同包片段合并后不会 include 自身）：
 
-- C++: `#include "common_types.bidl.h"`
-- C: `#include "common_types.bidl_c.h"`
+- C++: `#include "common.bidl.h"`（`common.bidl` 为被导入包的输出基名，规则见 2.1.6）
+- C: `#include "common.bidl_c.h"`
 
 #### 2.1.5 规则与限制
 
-- 不允许循环导入（A import B，B import A）
+- 不允许循环导入（A import B，B import A；同包片段之间也不允许循环 import）
 - 同一文件不会被重复加载（多个文件 import 同一依赖时只解析一次）
-- 不同文件的 package 名必须唯一（不允许两个文件声明相同的 package）
-- 编译主文件时，所有被导入的文件也会自动生成对应的代码文件
+- **同一个 package 可以拆分为多个 `.bidl` 文件**：多个文件声明相同 `package` 时视为同一逻辑包的片段，合并后共享同一作用域与生成命名空间
+- 同包文件之间引用类型时必须显式 `import` 定义该类型的文件；同包 import 不会创建新包/新命名空间，类型仍直接使用短名（无需 `pkg.` 前缀）
+- 编译器只按“显式输入文件 + 递归 import 闭包”加载文件，**不会按 package 名扫描目录或自动收集同包其它文件**
+- 需要完整生成一个多文件包时：提供一个包入口 `.bidl` import 全部片段，或在 `omni-idlc` / `omnic_generate(FILES ...)` 中显式列出该包全部文件
+- 默认情况下，编译主文件时其 import 闭包中所有包也会生成代码；`--no-import-generation` 可只生成显式列出的包（CMake 集成使用此模式，要求 `FILES` 列出全部包文件）
+- 单文件包输出名保持 `<file_basename>.h/.cpp`；多文件包统一生成一份 `<package>.bidl.h/.cpp`（C 为 `<package>.bidl_c.h/.c`），可用 `--output-basename=<name>` 覆盖
+
+#### 2.1.6 多文件同包示例
+
+```idl
+// common_types.bidl
+package demo;
+struct SensorData { int32 sensor_id; float64 temperature; }
+```
+
+```idl
+// sensor_service.bidl
+package demo;
+import "common_types.bidl";
+
+service SensorService {
+    SensorData GetLatestData();
+}
+```
+
+```idl
+// control_service.bidl
+package demo;
+import "common_types.bidl";
+
+service ControlService {
+    void ResetSensor(int32 sensor_id);
+}
+```
+
+```idl
+// demo.bidl —— 包入口：显式 import 全部片段，闭包完整
+package demo;
+import "common_types.bidl";
+import "sensor_service.bidl";
+import "control_service.bidl";
+```
+
+```bash
+omni-idlc --lang=cpp --output=generated idl/demo.bidl
+# 生成 generated/demo.bidl.h/.cpp（namespace demo 同时包含两个 service 与全部 struct）
+```
+
+也可以在命令行显式列出同一包的全部文件（等价于声明完整集合）：
+
+```bash
+omni-idlc --lang=cpp --output=generated --no-import-generation \
+  idl/common_types.bidl idl/sensor_service.bidl idl/control_service.bidl
+```
+
+同包跨文件使用类型但未 import 定义文件时，编译器报错并指出文件与缺失的 import。
 
 ## 3. 词法规则
 
@@ -704,18 +758,30 @@ omni-idlc --lang=all --output=./generated sensor_service.bidl
 | `--lang=<cpp\|c\|all>` | 目标语言 | `cpp` |
 | `--output=<dir>` | 输出目录（目录需已存在） | 当前目录 |
 | `--dep-file=<file>` | 生成 Makefile 格式依赖文件 | 不生成 |
+| `--no-import-generation` | 只为显式传入文件所属包生成代码 | 关闭（import 闭包全部生成） |
+| `--output-basename=<name>` | 覆盖输出基名（要求只有一个显式 package） | 按单/多文件规则自动计算 |
+
+命令行可传入一个或多个 `.bidl` 文件；同包多个文件合并为同一个逻辑包后统一校验、生成一份代码。
 
 ### 11.3 生成的文件
 
 ```bash
-# 输入: sensor_service.bidl
+# 单文件包: sensor_service.bidl（package 中只有该文件）
 # --lang=cpp 输出:
 #   sensor_service.bidl.h
 #   sensor_service.bidl.cpp
-#
 # --lang=c 输出:
 #   sensor_service.bidl_c.h
 #   sensor_service.bidl.c
+#
+# 多文件同包: package demo 由 common_types.bidl + sensor_service.bidl + control_service.bidl 组成
+# （通过包入口 demo.bidl import 三者，或命令行显式列出全部文件）
+# --lang=cpp 输出:
+#   demo.bidl.h
+#   demo.bidl.cpp
+# --lang=c 输出:
+#   demo.bidl_c.h
+#   demo.bidl.c
 ```
 
 ### 11.4 CMake 集成
@@ -727,10 +793,14 @@ find_package(OmniBinder REQUIRED)
 add_executable(my_service main.cpp)
 
 # 自动编译 IDL 文件并生成代码
+# 同一 package 的多个文件一起列在 FILES 中：配置期按 package 分组，一次调用生成一份包级代码
 omnic_generate(
     TARGET my_service
     LANGUAGE cpp
-    FILES sensor_service.bidl
+    FILES
+        idl/common_types.bidl
+        idl/sensor_service.bidl
+        idl/control_service.bidl
     OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated
 )
 

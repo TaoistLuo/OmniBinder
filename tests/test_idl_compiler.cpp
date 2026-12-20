@@ -1147,6 +1147,336 @@ TEST(IdlCompilerTest, ParserResourceBudgetsRejectBeforeGrowth) {
     }
 }
 
+// ============================================================
+// 多文件同 package（package 是作用域，文件是片段；import 决定闭包）
+// ============================================================
+
+static void writeTextFile(const std::string& path, const std::string& text) {
+    std::ofstream f(path.c_str());
+    f << text;
+}
+
+static bool parseSourceFile(const std::string& path, ParseContext& ctx, AstFile& ast) {
+    std::ifstream ifs(path.c_str());
+    if (!ifs.good()) return false;
+    std::string source((std::istreambuf_iterator<char>(ifs)),
+                       std::istreambuf_iterator<char>());
+    Lexer lexer(source);
+    Parser parser(lexer, ctx, path);
+    return parser.parse(ast) && !parser.hasError();
+}
+
+TEST(IdlCompilerTest, ParserMergesMultiFileSamePackageThroughImports) {
+    const std::string dir = "/tmp/omni-idlc_test_multi_file_package";
+    removeTree(dir);
+    ensureDir(dir);
+    writeTextFile(dir + "/common_types.bidl",
+        "package demo;\n"
+        "struct SensorData { int32 sensor_id; float64 temperature; }\n"
+        "struct Status { int32 code; string message; }\n");
+    writeTextFile(dir + "/sensor_service.bidl",
+        "package demo;\n"
+        "import \"common_types.bidl\";\n"
+        "service SensorService {\n"
+        "    SensorData GetLatestData();\n"
+        "    Status Calibrate(SensorData input);\n"
+        "}\n");
+    writeTextFile(dir + "/control_service.bidl",
+        "package demo;\n"
+        "import \"common_types.bidl\";\n"
+        "service ControlService { void ResetSensor(int32 sensor_id); }\n");
+    writeTextFile(dir + "/demo.bidl",
+        "package demo;\n"
+        "import \"common_types.bidl\";\n"
+        "import \"sensor_service.bidl\";\n"
+        "import \"control_service.bidl\";\n");
+
+    ParseContext ctx;
+    AstFile ast;
+    ASSERT_TRUE(parseSourceFile(dir + "/demo.bidl", ctx, ast));
+    std::string error;
+    ASSERT_TRUE(validateSemantics(ast, ctx, error)) << error;
+
+    ASSERT_EQ(ctx.loaded_packages.size(), 1u);
+    ASSERT_TRUE(ctx.loaded_packages.count("demo") != 0);
+    EXPECT_EQ(ctx.package_files["demo"].size(), 4u);
+    EXPECT_EQ(ctx.loaded_packages["demo"].structs.size(), 2u);
+    EXPECT_EQ(ctx.loaded_packages["demo"].services.size(), 2u);
+    EXPECT_EQ(ast.package_name, "demo");
+    EXPECT_EQ(ast.services.size(), 2u) << "validated root should be merged package AST";
+}
+
+TEST(IdlCompilerTest, SamePackageCrossFileUseRequiresImport) {
+    const std::string dir = "/tmp/omni-idlc_test_multi_file_no_import";
+    removeTree(dir);
+    ensureDir(dir);
+    writeTextFile(dir + "/common_types.bidl",
+        "package demo;\n"
+        "struct SensorData { int32 sensor_id; }\n");
+    writeTextFile(dir + "/sensor_service.bidl",
+        "package demo;\n"
+        "service SensorService { SensorData GetLatestData(); }\n");
+    writeTextFile(dir + "/entry.bidl",
+        "package demo;\n"
+        "import \"common_types.bidl\";\n"
+        "import \"sensor_service.bidl\";\n");
+
+    ParseContext ctx;
+    AstFile ast;
+    ASSERT_TRUE(parseSourceFile(dir + "/entry.bidl", ctx, ast));
+    std::string error;
+    EXPECT_FALSE(validateSemantics(ast, ctx, error));
+    EXPECT_NE(error.find("without importing it"), std::string::npos) << error;
+    EXPECT_NE(error.find("SensorData"), std::string::npos) << error;
+    EXPECT_NE(error.find("sensor_service.bidl"), std::string::npos) << error;
+}
+
+TEST(IdlCompilerTest, SamePackageMultipleFileImportClosureTransactions) {
+    const std::string dir = "/tmp/omni-idlc_test_multi_file_duplicate";
+    removeTree(dir);
+    ensureDir(dir);
+    writeTextFile(dir + "/common_types.bidl",
+        "package demo;\n"
+        "struct SensorData { int32 sensor_id; }\n"
+        "service ControlService { void ResetSensor(int32 sensor_id); }\n");
+    writeTextFile(dir + "/dup_service.bidl",
+        "package demo;\n"
+        "import \"common_types.bidl\";\n"
+        "struct SensorData { int32 other; }\n"
+        "service ControlService { void Duplicate(); }\n");
+    writeTextFile(dir + "/entry.bidl",
+        "package demo;\n"
+        "import \"common_types.bidl\";\n"
+        "import \"dup_service.bidl\";\n");
+
+    ParseContext ctx;
+    AstFile ast;
+    ASSERT_TRUE(parseSourceFile(dir + "/entry.bidl", ctx, ast));
+    std::string error;
+    EXPECT_FALSE(validateSemantics(ast, ctx, error));
+    EXPECT_NE(error.find("duplicate declaration 'demo.SensorData'"), std::string::npos)
+        << error;
+    EXPECT_NE(error.find("common_types.bidl"), std::string::npos) << error;
+    EXPECT_NE(error.find("dup_service.bidl"), std::string::npos) << error;
+}
+
+TEST(IdlCompilerTest, SamePackageACyclicImportRejected) {
+    const std::string dir = "/tmp/omni-idlc_test_multi_file_cycle";
+    removeTree(dir);
+    ensureDir(dir);
+    writeTextFile(dir + "/a.bidl",
+        "package demo;\n"
+        "import \"b.bidl\";\n"
+        "service A { void Ping(); }\n");
+    writeTextFile(dir + "/b.bidl",
+        "package demo;\n"
+        "import \"a.bidl\";\n"
+        "service B { void Pong(); }\n");
+    ParseContext ctx;
+    AstFile ast;
+    EXPECT_FALSE(parseSourceFile(dir + "/a.bidl", ctx, ast));
+    ASSERT_FALSE(ctx.file_asts.count(dir + "/a.bidl") != 0 && ctx.loaded_packages["demo"].services.size() == 2u);
+}
+
+TEST(IdlCompilerTest, SamePackagePublishesRequiresImportingTopicFile) {
+    const std::string dir = "/tmp/omni-idlc_test_multi_file_publish_import";
+    removeTree(dir);
+    ensureDir(dir);
+    writeTextFile(dir + "/topics.bidl",
+        "package demo;\n"
+        "topic AlarmEvent { int32 code; }\n");
+    writeTextFile(dir + "/alarm_service.bidl",
+        "package demo;\n"
+        "service AlarmService {\n"
+        "    void Raise(int32 code);\n"
+        "    publishes AlarmEvent;\n"
+        "}\n");
+    writeTextFile(dir + "/entry.bidl",
+        "package demo;\n"
+        "import \"topics.bidl\";\n"
+        "import \"alarm_service.bidl\";\n");
+    ParseContext ctx;
+    AstFile ast;
+    ASSERT_TRUE(parseSourceFile(dir + "/entry.bidl", ctx, ast));
+    std::string error;
+    EXPECT_FALSE(validateSemantics(ast, ctx, error));
+    EXPECT_NE(error.find("publishes topic 'demo.AlarmEvent'"), std::string::npos) << error;
+    EXPECT_NE(error.find("topics.bidl"), std::string::npos) << error;
+    EXPECT_NE(error.find("without importing it"), std::string::npos) << error;
+}
+
+TEST(IdlCompilerTest, SingleFileAndMultiFileSamePackageKeepIdsAndHashes) {
+    const std::string dir = "/tmp/omni-idlc_test_multi_file_id_stability";
+    removeTree(dir);
+    ensureDir(dir);
+
+    // 单文件包（声明顺序：类型 -> topic -> services）
+    writeTextFile(dir + "/single.bidl",
+        "package demo;\n"
+        "struct SensorData { int32 sensor_id; float64 temperature; }\n"
+        "struct Status { int32 code; string message; }\n"
+        "topic SensorUpdate { SensorData data; }\n"
+        "service SensorService {\n"
+        "    SensorData GetLatestData();\n"
+        "    Status Calibrate(SensorData input);\n"
+        "    publishes SensorUpdate;\n"
+        "}\n"
+        "service ControlService { void ResetSensor(int32 sensor_id); }\n");
+
+    // 等价的多文件同包拆分
+    writeTextFile(dir + "/common_types.bidl",
+        "package demo;\n"
+        "struct SensorData { int32 sensor_id; float64 temperature; }\n"
+        "struct Status { int32 code; string message; }\n");
+    writeTextFile(dir + "/sensor_service.bidl",
+        "package demo;\n"
+        "import \"common_types.bidl\";\n"
+        "service SensorService {\n"
+        "    SensorData GetLatestData();\n"
+        "    Status Calibrate(SensorData input);\n"
+        "    publishes SensorUpdate;\n"
+        "}\n"
+        "topic SensorUpdate { SensorData data; }\n");
+    writeTextFile(dir + "/control_service.bidl",
+        "package demo;\n"
+        "import \"common_types.bidl\";\n"
+        "service ControlService { void ResetSensor(int32 sensor_id); }\n");
+    writeTextFile(dir + "/entry.bidl",
+        "package demo;\n"
+        "import \"common_types.bidl\";\n"
+        "import \"sensor_service.bidl\";\n"
+        "import \"control_service.bidl\";\n");
+
+    ParseContext single_ctx;
+    AstFile single_ast;
+    ASSERT_TRUE(parseSourceFile(dir + "/single.bidl", single_ctx, single_ast));
+    std::string error;
+    ASSERT_TRUE(validateSemantics(single_ast, single_ctx, error)) << error;
+
+    ParseContext split_ctx;
+    AstFile split_ast;
+    ASSERT_TRUE(parseSourceFile(dir + "/entry.bidl", split_ctx, split_ast));
+    ASSERT_TRUE(validateSemantics(split_ast, split_ctx, error)) << error;
+
+    const AstFile& single = single_ctx.loaded_packages["demo"];
+    const AstFile& split = split_ctx.loaded_packages["demo"];
+    ASSERT_EQ(single.services.size(), 2u);
+    ASSERT_EQ(split.services.size(), 2u);
+    for (size_t i = 0; i < single.services.size(); ++i) {
+        const ServiceDef& ss = single.services[i];
+        const ServiceDef* ps = NULL;
+        for (size_t j = 0; j < split.services.size(); ++j)
+            if (split.services[j].name == ss.name) ps = &split.services[j];
+        ASSERT_TRUE(ps != NULL) << ss.name;
+        EXPECT_EQ(fnv1a_hash("demo." + ss.name), fnv1a_hash("demo." + ps->name));
+        EXPECT_EQ(fnv1a_hash("demo." + ss.name + "." + ss.methods[0].name),
+                  fnv1a_hash("demo." + ps->name + "." + ps->methods[0].name));
+        ASSERT_EQ(ss.methods.size(), ps->methods.size());
+        for (size_t m = 0; m < ss.methods.size(); ++m) {
+            const MethodDef* pm = NULL;
+            for (size_t k = 0; k < ps->methods.size(); ++k)
+                if (ps->methods[k].name == ss.methods[m].name) pm = &ps->methods[k];
+            ASSERT_TRUE(pm != NULL) << ss.methods[m].name;
+            EXPECT_EQ(computeMethodHash(ss.methods[m], single, single_ctx),
+                      computeMethodHash(*pm, split, split_ctx));
+        }
+    }
+    ASSERT_EQ(single.topics.size(), 1u);
+    ASSERT_EQ(split.topics.size(), 1u);
+    EXPECT_EQ(single.topics[0].name, split.topics[0].name);
+    EXPECT_EQ(computeTopicHash(single.topics[0], single, single_ctx),
+              computeTopicHash(split.topics[0], split, split_ctx));
+}
+
+TEST(IdlCompilerTest, CodegenMultiFileSamePackageProducesSinglePackageUnit) {
+    const std::string dir = "/tmp/omni-idlc_test_multi_file_codegen";
+    removeTree(dir);
+    ensureDir(dir);
+    writeTextFile(dir + "/common_types.bidl",
+        "package demo;\n"
+        "struct SensorData { int32 sensor_id; float64 temperature; }\n"
+        "struct Status { int32 code; string message; }\n");
+    writeTextFile(dir + "/sensor_service.bidl",
+        "package demo;\n"
+        "import \"common_types.bidl\";\n"
+        "service SensorService { SensorData GetLatestData(); }\n");
+    writeTextFile(dir + "/control_service.bidl",
+        "package demo;\n"
+        "import \"common_types.bidl\";\n"
+        "service ControlService { void ResetSensor(int32 sensor_id); }\n");
+    writeTextFile(dir + "/entry.bidl",
+        "package demo;\n"
+        "import \"common_types.bidl\";\n"
+        "import \"sensor_service.bidl\";\n"
+        "import \"control_service.bidl\";\n");
+
+    ParseContext ctx;
+    AstFile ast;
+    ASSERT_TRUE(parseSourceFile(dir + "/entry.bidl", ctx, ast));
+    std::string error;
+    ASSERT_TRUE(validateSemantics(ast, ctx, error)) << error;
+    ctx.package_output_basenames["demo"] = "demo.bidl";
+
+    const std::string out = dir + "/out";
+    ensureDir(out);
+    CppCodeGen cpp_gen;
+    CCodeGen c_gen;
+    ASSERT_TRUE(cpp_gen.generate(ast, out, "demo.bidl", ctx));
+    ASSERT_TRUE(c_gen.generate(ast, out, "demo.bidl", ctx));
+
+    const std::string header = readFile(out + "/demo.bidl.h");
+    const std::string c_header = readFile(out + "/demo.bidl_c.h");
+    EXPECT_NE(header.find("namespace demo {"), std::string::npos);
+    EXPECT_NE(header.find("class SensorServiceStub"), std::string::npos);
+    EXPECT_NE(header.find("class ControlServiceStub"), std::string::npos);
+    EXPECT_NE(header.find("struct SensorData {"), std::string::npos);
+    EXPECT_NE(c_header.find("demo_SensorService_stub_create"), std::string::npos);
+    EXPECT_NE(c_header.find("demo_ControlService_stub_create"), std::string::npos);
+    EXPECT_FALSE(std::ifstream((out + "/sensor_service.bidl.h").c_str()).good());
+}
+
+TEST(IdlCompilerTest, ExecutableGeneratesMultiFileSamePackage) {
+#ifndef OMNI_IDLC_PATH
+    GTEST_SKIP() << "omni-idlc executable is not built in this configuration";
+#else
+    const std::string dir = "/tmp/omni-idlc_test_multi_file_exe";
+    removeTree(dir);
+    ensureDir(dir);
+    ensureDir(dir + "/gen");
+    writeTextFile(dir + "/common_types.bidl",
+        "package demo;\nstruct SensorData { int32 sensor_id; }\n");
+    writeTextFile(dir + "/sensor_service.bidl",
+        "package demo;\nimport \"common_types.bidl\";\n"
+        "service SensorService { SensorData GetLatestData(); }\n");
+    writeTextFile(dir + "/control_service.bidl",
+        "package demo;\nimport \"common_types.bidl\";\n"
+        "service ControlService { void ResetSensor(int32 sensor_id); }\n");
+    writeTextFile(dir + "/entry.bidl",
+        "package demo;\nimport \"common_types.bidl\";\n"
+        "import \"sensor_service.bidl\";\nimport \"control_service.bidl\";\n");
+
+    const std::string cmd = std::string(OMNI_IDLC_PATH) + " --lang=cpp --output=" +
+        dir + "/gen --dep-file=" + dir + "/gen/demo.d " +
+        dir + "/entry.bidl > /dev/null 2>&1";
+    ASSERT_EQ(system(cmd.c_str()), 0);
+    EXPECT_TRUE(std::ifstream((dir + "/gen/demo.bidl.h").c_str()).good());
+    EXPECT_TRUE(std::ifstream((dir + "/gen/demo.bidl.cpp").c_str()).good());
+    EXPECT_FALSE(std::ifstream((dir + "/gen/sensor_service.bidl.h").c_str()).good());
+    const std::string dep = readFile(dir + "/gen/demo.d");
+    EXPECT_NE(dep.find("demo.bidl.h"), std::string::npos);
+    EXPECT_NE(dep.find("common_types.bidl"), std::string::npos);
+    EXPECT_NE(dep.find("sensor_service.bidl"), std::string::npos);
+
+    const std::string cmd2 = std::string(OMNI_IDLC_PATH) + " --lang=cpp --output=" +
+        dir + "/gen --no-import-generation --output-basename=explicit_demo " +
+        dir + "/sensor_service.bidl " + dir + "/control_service.bidl " +
+        dir + "/common_types.bidl > /dev/null 2>&1";
+    ASSERT_EQ(system(cmd2.c_str()), 0);
+    EXPECT_TRUE(std::ifstream((dir + "/gen/explicit_demo.h").c_str()).good());
+    EXPECT_TRUE(std::ifstream((dir + "/gen/explicit_demo.cpp").c_str()).good());
+#endif
+}
+
 TEST(IdlCompilerTest, ExecutableRejectsPackageLessGenerationWithoutOutput) {
 #ifndef OMNI_IDLC_PATH
     GTEST_SKIP() << "omni-idlc executable is not built in this configuration";

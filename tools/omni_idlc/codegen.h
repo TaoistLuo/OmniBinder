@@ -236,6 +236,28 @@ inline const AstFile* findTypeAst(const AstFile& owner, const ParseContext& cont
     return it == context.loaded_packages.end() ? NULL : &it->second;
 }
 
+/* @brief 获取包生成代码的输出基名（不含 .h/.cpp 后缀）
+ * @param[in] context 全量解析上下文
+ * @param[in] package 目标包名
+ * @return 单文件包返回源文件基名（保持既有输出名）；多文件包默认返回 "<package>.bidl" */
+inline std::string packageOutputBasename(const ParseContext& context,
+                                         const std::string& package) {
+    std::map<std::string, std::string>::const_iterator out =
+        context.package_output_basenames.find(package);
+    if (out != context.package_output_basenames.end() && !out->second.empty()) {
+        return out->second;
+    }
+    std::map<std::string, AstFile>::const_iterator loaded =
+        context.loaded_packages.find(package);
+    if (loaded != context.loaded_packages.end()) {
+        const std::string& path = loaded->second.file_path;
+        size_t slash = path.find_last_of("/\\");
+        std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
+        if (!base.empty()) return base;
+    }
+    return package + ".bidl";
+}
+
 /* @brief 递归计算类型布局哈希
  * @param[in] t 类型引用
  * @param[in] ast 当前类型所属 AST（字段相对包解析基准）

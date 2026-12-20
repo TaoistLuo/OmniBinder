@@ -189,15 +189,15 @@ void CppCodeGen::generateHeader(const AstFile& ast, std::ostream& os, const std:
     os << "#include <omnibinder/result.h>\n";
     os << "#include <string>\n#include <vector>\n#include <functional>\n\n";
 
-    // 生成被导入文件的 #include
-    for (size_t i = 0; i < ast.imports.size(); ++i) {
-        // 从 import 路径提取文件名
-        std::string imp = ast.imports[i];
-        size_t slash = imp.find_last_of("/\\");
-        if (slash != std::string::npos) imp = imp.substr(slash + 1);
-        os << "#include \"" << imp << ".h\"\n";
+    // 生成被导入包的 #include（同包片段已合并到当前输出，不再 include 自身）
+    bool any_include = false;
+    for (size_t i = 0; i < ast.imported_packages.size(); ++i) {
+        const std::string& imp = ast.imported_packages[i];
+        if (imp == ast.package_name) continue;
+        os << "#include \"" << packageOutputBasename(*context_, imp) << ".h\"\n";
+        any_include = true;
     }
-    if (!ast.imports.empty()) os << "\n";
+    if (any_include) os << "\n";
 
     os << "namespace " << pkg_ << " {\n\n";
 

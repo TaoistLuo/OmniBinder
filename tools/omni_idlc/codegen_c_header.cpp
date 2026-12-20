@@ -91,14 +91,15 @@ void CCodeGen::generateHeader(const AstFile& ast, std::ostream& os, const std::s
     os << "#include <omnibinder/omnibinder_c.h>\n";
     os << "#include <stdint.h>\n#include <stddef.h>\n#include <string.h>\n\n";
 
-    // 生成被导入文件的 #include
-    for (size_t i = 0; i < ast.imports.size(); ++i) {
-        std::string imp = ast.imports[i];
-        size_t slash = imp.find_last_of("/\\");
-        if (slash != std::string::npos) imp = imp.substr(slash + 1);
-        os << "#include \"" << imp << "_c.h\"\n";
+    // 生成被导入包的 #include（同包片段已合并到当前输出，不再 include 自身）
+    bool any_include = false;
+    for (size_t i = 0; i < ast.imported_packages.size(); ++i) {
+        const std::string& imp = ast.imported_packages[i];
+        if (imp == ast.package_name) continue;
+        os << "#include \"" << packageOutputBasename(*context_, imp) << "_c.h\"\n";
+        any_include = true;
     }
-    if (!ast.imports.empty()) os << "\n";
+    if (any_include) os << "\n";
 
     os << "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n";
 

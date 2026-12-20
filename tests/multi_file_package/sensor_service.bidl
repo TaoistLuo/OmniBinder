@@ -1,0 +1,13 @@
+package demomf;
+
+import "common_types.bidl";
+
+service SensorService {
+    SensorData GetLatestData();
+    Status     Calibrate(SensorData input);
+    publishes SensorUpdate;
+}
+
+topic SensorUpdate {
+    SensorData data;
+}

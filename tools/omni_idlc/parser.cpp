@@ -1,5 +1,6 @@
 #include "parser.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -174,6 +175,13 @@ bool Parser::parse(AstFile& ast) {
     std::string normalized_self;
     if (!file_path_.empty()) {
         normalized_self = normalizePath(file_path_);
+        // 同一文件已被本次上下文（显式输入或 import）加载：复用原片段，避免重复合并声明
+        std::map<std::string, AstFile>::const_iterator already =
+            ctx_->file_asts.find(normalized_self);
+        if (already != ctx_->file_asts.end()) {
+            ast = already->second;
+            return true;
+        }
         ctx_->processing_files.insert(normalized_self);
     }
     
@@ -193,19 +201,47 @@ bool Parser::parse(AstFile& ast) {
     if (!has_error_) {
         // 注册当前文件的类型到全局类型表
         registerTypes(ast);
-        
-        // 将当前文件的 AST 存入上下文
-        if (!ast.package_name.empty()) {
-            // 检查包名是否已被其他文件使用
-            std::map<std::string, AstFile>::iterator it =
-                ctx_->loaded_packages.find(ast.package_name);
-            if (it != ctx_->loaded_packages.end() && it->second.file_path != file_path_) {
-                error("Package '" + ast.package_name + "' already defined in '" +
-                      it->second.file_path + "'");
-                if (!normalized_self.empty()) ctx_->processing_files.erase(normalized_self);
-                return false;
+
+        // 保存文件级片段（即使 package 为空也保存，供语义校验定位头部错误）
+        const std::string file_key = normalized_self.empty() ? file_path_ : normalized_self;
+        if (!file_key.empty()) {
+            ctx_->file_asts[file_key] = ast;
+            if (!ast.package_name.empty()) {
+                ctx_->file_to_package[file_key] = ast.package_name;
             }
-            ctx_->loaded_packages[ast.package_name] = ast;
+        }
+
+        // 同一 package 的多个文件是同一逻辑包的作用域片段：合并为包级 AST
+        if (!ast.package_name.empty()) {
+            std::vector<std::string>& files = ctx_->package_files[ast.package_name];
+            if (file_key.empty() ||
+                std::find(files.begin(), files.end(), file_key) == files.end()) {
+                files.push_back(file_key);
+            }
+
+            AstFile& merged = ctx_->loaded_packages[ast.package_name];
+            if (merged.package_name.empty()) {
+                merged.package_name = ast.package_name;
+                merged.file_path = ast.file_path;
+                merged.package_declaration_count = 1;
+                merged.imports_before_declarations = true;
+                merged.package_before_imports_and_declarations = true;
+            }
+            merged.structs.insert(merged.structs.end(), ast.structs.begin(), ast.structs.end());
+            merged.topics.insert(merged.topics.end(), ast.topics.begin(), ast.topics.end());
+            merged.services.insert(merged.services.end(), ast.services.begin(), ast.services.end());
+            for (size_t i = 0; i < ast.imports.size(); ++i) {
+                if (std::find(merged.imports.begin(), merged.imports.end(), ast.imports[i])
+                    == merged.imports.end()) {
+                    merged.imports.push_back(ast.imports[i]);
+                }
+            }
+            for (size_t i = 0; i < ast.imported_packages.size(); ++i) {
+                if (std::find(merged.imported_packages.begin(), merged.imported_packages.end(),
+                              ast.imported_packages[i]) == merged.imported_packages.end()) {
+                    merged.imported_packages.push_back(ast.imported_packages[i]);
+                }
+            }
         }
     }
     
@@ -252,6 +288,7 @@ bool Parser::parseImport(AstFile& ast) {
         ctx_->file_to_package.find(normalized);
     if (known != ctx_->file_to_package.end()) {
         ast.imported_packages.push_back(known->second);
+        ast.imported_files.push_back(normalized);
         return true;
     }
     
@@ -306,10 +343,11 @@ bool Parser::parseImport(AstFile& ast) {
         return false;
     }
     
-    // 记录文件到包名的映射
+    // 记录文件到包名的映射（parse() 已保存片段；此处保持与原流程一致）
     ctx_->file_to_package[normalized] = dep_ast.package_name;
     ast.imported_packages.push_back(dep_ast.package_name);
-    
+    ast.imported_files.push_back(normalized);
+
     return true;
 }
 

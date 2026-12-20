@@ -1,0 +1,11 @@
+package demomf;
+
+struct SensorData {
+    int32  sensor_id;
+    float64 temperature;
+}
+
+struct Status {
+    int32  code;
+    string message;
+}
