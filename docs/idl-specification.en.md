@@ -896,7 +896,7 @@ int  demo_Payload_serialize(const demo_Payload* self, omni_buffer_t* buf);
 int  demo_Payload_deserialize(demo_Payload* self, omni_buffer_t* buf);
 ```
 
-- Setters deep-copy into a temporary before clearing the old branch and taking ownership; string uses `omni_strdup`, bytes uses `omni_malloc+memcpy`, struct/topic/union/array deep-copy via serialize+deserialize. Allocation/copy failure keeps the old branch intact (or leaves the union Unset when there was none), and calls such as `set_text(p.value.text)` are self-alias safe.
+- Setters copy into a temporary before clearing the old branch and taking ownership; string uses `omni_strdup`, bytes uses `omni_malloc+memcpy`, struct/topic/union/array deep-copy via serialize+deserialize. Allocation/copy failure keeps the old branch intact (or leaves the union Unset when there was none), and calls such as `set_text(p.value.text)` are self-alias safe. Branches composed only of scalars/enums and plain nested struct/topic types (no string/bytes/array/union) use a stack value-copy fast path without creating a temporary Buffer; dynamic branches still use the generic deep-copy path.
 - `destroy`/`clear`/failed deserialize frees only the active branch based on the current tag: bytes frees `value.<name>.data`, arrays call `*_destroy`, struct/topic/union call `_destroy`.
 - `tag_name` returns the enum member name for every known bound-enum value (including the value-0 Unset member); unknown tags return `"UNKNOWN"`.
 - All generated C `*_serialize` functions (struct/topic/union/array) return `int` (1 success, 0 failure), matching the C++ `bool serialize` contract; `*_deserialize` also returns `int` (1/0). C generation remains C-only and depends only on `<stdint.h>`/the omnibinder C runtime.

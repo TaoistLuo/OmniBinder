@@ -16,6 +16,7 @@ enum PayloadTag : uint8 {
     PAYLOAD_WRAPPED = 6,
     PAYLOAD_MODE    = 7,
     PAYLOAD_SEVERITY = 8,
+    PAYLOAD_PLAIN   = 20,
 }
 
 struct SensorData {
@@ -42,6 +43,11 @@ struct SeverityBox {
     SeverityHolder holder;
 }
 
+struct PlainData {
+    int32 value;
+    Mode  mode;
+}
+
 union Payload : PayloadTag {
     int32      code  = PAYLOAD_CODE;
     string     text  = PAYLOAD_TEXT;
@@ -50,6 +56,7 @@ union Payload : PayloadTag {
     array<Mode> modes = PAYLOAD_MODES;
     Mode       mode  = PAYLOAD_MODE;
     Severity   severity = PAYLOAD_SEVERITY;
+    PlainData  plain = PAYLOAD_PLAIN;
 }
 
 union Wrapped : PayloadTag {

@@ -437,6 +437,21 @@ TEST(IdlEnumUnionGeneratedTest, CGeneratedUnionAndEnumRoundtrip) {
     EXPECT_EQ(static_cast<int>(severity_box.holder.severity), 3);
     eudemo_SeverityBox_destroy(&severity_box);
 
+    // 纯标量/enum 嵌套 struct 分支走值拷贝快路径，自别名安全。
+    eudemo_PlainData plain;
+    eudemo_PlainData_init(&plain);
+    plain.value = 321;
+    plain.mode = EUDEMO_MODE_ONLINE;
+    eudemo_Payload_set_plain(&p, &plain);
+    plain.value = 0;
+    EXPECT_EQ(eudemo_Payload_is_plain(&p), 1);
+    EXPECT_EQ(p.value.plain.value, 321);
+    EXPECT_EQ(p.value.plain.mode, EUDEMO_MODE_ONLINE);
+    eudemo_Payload_set_plain(&p, &p.value.plain);
+    EXPECT_EQ(p.value.plain.value, 321);
+    EXPECT_EQ(p.value.plain.mode, EUDEMO_MODE_ONLINE);
+    eudemo_PlainData_destroy(&plain);
+
     // enum 作为结构体字段，未知数值同样按底层宽度保留
     omni_buffer_t* enum_raw = omni_buffer_create();
     omni_buffer_write_uint8(enum_raw, 200);

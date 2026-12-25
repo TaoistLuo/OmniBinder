@@ -973,7 +973,7 @@ int  demo_Payload_serialize(const demo_Payload* self, omni_buffer_t* buf);
 int  demo_Payload_deserialize(demo_Payload* self, omni_buffer_t* buf);
 ```
 
-- setter 先在临时对象中完成深拷贝，再清理旧分支并接管新值；string 用 `omni_strdup`，bytes 用 `omni_malloc+memcpy`，struct/topic/union/array 通过 serialize+deserialize 做深拷贝；分配/拷贝失败时不清空旧分支（无旧分支则保持 Unset），且支持 `set_text(p.value.text)` 等自别名调用。
+- setter 先在临时对象中完成拷贝，再清理旧分支并接管新值；string 用 `omni_strdup`，bytes 用 `omni_malloc+memcpy`，struct/topic/union/array 通过 serialize+deserialize 做深拷贝；分配/拷贝失败时不清空旧分支（无旧分支则保持 Unset），且支持 `set_text(p.value.text)` 等自别名调用。由纯标量/enum 及普通嵌套 struct/topic 组成、不含 string/bytes/array/union 的分支使用栈上值拷贝快路径，不创建临时 Buffer；动态分支仍走通用深拷贝路径。
 - `destroy`/`clear`/反序列化失败按当前 tag 只销毁活跃分支；bytes 释放 `value.<name>.data`，array 调用对应 `*_destroy`，struct/topic/union 调用对应 `_destroy`。
 - `tag_name` 对绑定 enum 的已知值返回枚举成员名字符串（含 0 值 Unset 成员），未知 tag 返回 `"UNKNOWN"`。
 - C 生成的所有 `*_serialize`（struct/topic/union/array）统一返回 `int`（1 成功，0 失败），与 C++ 的 `bool serialize` 语义对应；`*_deserialize` 也返回 `int`（1/0）。C 代码生成不依赖 C++，使用 `<stdint.h>`/omnibinder C 运行时。

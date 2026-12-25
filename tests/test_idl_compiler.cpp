@@ -2699,6 +2699,9 @@ TEST(IdlCompilerTest, CodegenCppAndCEnumUnionPatterns) {
     EXPECT_NE(c_c.find("omni_buffer_mark_error(buf, OMNI_ERR_SERIALIZE)"), std::string::npos);
     EXPECT_NE(c_c.find("demo_Payload_set_text"), std::string::npos);
     EXPECT_NE(c_c.find("case DEMO_PAYLOADTAG_PAYLOAD_DATA:"), std::string::npos);
+    // 纯标量/enum 的 struct 分支使用栈上值拷贝快路径，不创建临时 Buffer
+    EXPECT_NE(c_c.find("tmp = *value;"), std::string::npos);
+    EXPECT_NE(c_c.find("self->value.data = tmp;"), std::string::npos);
 }
 
 TEST(IdlCompilerTest, CodegenCppTagNamedTypesCompile) {

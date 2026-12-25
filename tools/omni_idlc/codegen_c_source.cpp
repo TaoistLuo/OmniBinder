@@ -326,6 +326,65 @@ static std::string cUnionTagConstant(const UnionDef& u, const UnionBranchDef& br
     return cEnumConstantName(enum_pkg, u.tag_enum.custom_name, branch.tag_member);
 }
 
+/* @brief 判断 C 复合分支是否可用普通结构体赋值完成值拷贝
+ * @param[in] type 分支类型
+ * @param[in] owner_ast 当前类型所属包 AST
+ * @param[in] context 解析上下文
+ * @param[in,out] active 当前递归路径上的类型集合
+ * @return 仅由标量/enum/普通嵌套 struct/topic 组成时返回 true
+ * @note 仅用于 setter 的快路径：不含 string/bytes/array/union 等动态或
+ *       需校验的类型时，临时结构体赋值即可安全完成自别名安全拷贝，避免
+ *       为浅层 POD 数据创建临时 Buffer 并做完整序列化/反序列化。
+ */
+static bool isCTrivialCopyValue(const TypeRef& type, const AstFile& owner_ast,
+                                const ParseContext& context,
+                                std::set<std::string>& active) {
+    if (type.isArray()) return false;
+    if (type.primitive == TYPE_STRING || type.primitive == TYPE_BYTES ||
+        type.primitive == TYPE_VOID) {
+        return false;
+    }
+    if (type.primitive != TYPE_CUSTOM) return true;
+    if (isCEnumType(type)) return true;
+    if (type.custom_kind == CUSTOM_UNION) return false;
+    if (type.custom_kind != CUSTOM_STRUCT && type.custom_kind != CUSTOM_TOPIC) return false;
+
+    const std::string package = type.package_name.empty()
+        ? owner_ast.package_name : type.package_name;
+    const std::string qualified = package + "." + type.custom_name;
+    if (!active.insert(qualified).second) return false;
+    const AstFile* ast = findTypeAst(owner_ast, context, package);
+    bool trivial = false;
+    if (ast) {
+        const std::vector<FieldDef>* fields = NULL;
+        for (size_t i = 0; i < ast->structs.size(); ++i) {
+            if (ast->structs[i].name == type.custom_name) {
+                fields = &ast->structs[i].fields;
+                break;
+            }
+        }
+        if (!fields) {
+            for (size_t i = 0; i < ast->topics.size(); ++i) {
+                if (ast->topics[i].name == type.custom_name) {
+                    fields = &ast->topics[i].fields;
+                    break;
+                }
+            }
+        }
+        if (fields) {
+            trivial = true;
+            for (size_t i = 0; i < fields->size(); ++i) {
+                if (!isCTrivialCopyValue((*fields)[i].type, *ast, context, active)) {
+                    trivial = false;
+                    break;
+                }
+            }
+        }
+    }
+    active.erase(qualified);
+    return trivial;
+}
+
 void CCodeGen::genUnionSource(const UnionDef& u, const AstFile& ast, std::ostream& os) {
     (void)ast;
     const std::string tname = pkg_ + "_" + u.name;
@@ -407,33 +466,44 @@ void CCodeGen::genUnionSource(const UnionDef& u, const AstFile& ast, std::ostrea
         } else if (isCompositePointerType(branch.type)) {
             const std::string ctype = cTypeName(branch.type, pkg_);
             const std::string cpfx = cDestroyPrefix(branch.type, pkg_);
+            std::set<std::string> active;
+            const bool trivial = context_ &&
+                isCTrivialCopyValue(branch.type, ast, *context_, active);
             os << "    " << ctype << " tmp;\n";
-            os << "    omni_buffer_t* buf;\n";
+            if (!trivial) os << "    omni_buffer_t* buf;\n";
             os << "    if (!value) { " << tname << "_clear(self); return; }\n";
-            os << "    " << cpfx << "_init(&tmp);\n";
-            os << "    buf = omni_buffer_create();\n";
-            os << "    if (!buf) { " << cpfx << "_destroy(&tmp); return; }\n";
-            os << "    if (!" << cpfx << "_serialize(value, buf)) {\n";
-            os << "        " << cpfx << "_destroy(&tmp);\n";
-            os << "        omni_buffer_destroy(buf);\n";
-            os << "        return;\n";
-            os << "    }\n";
-            // 生成的 serialize 已显式返回 int；这里再检查 buffer error，确保
-            // 即使实现返回成功但已标记未知 tag 等错误，也不会在 deserialize
-            // 清除 error 后被误当成成功并覆盖旧分支。
-            os << "    if (omni_buffer_error(buf) != 0) {\n";
-            os << "        " << cpfx << "_destroy(&tmp);\n";
-            os << "        omni_buffer_destroy(buf);\n";
-            os << "        return;\n";
-            os << "    }\n";
-            os << "    if (!" << cpfx << "_deserialize(&tmp, buf)) {\n";
-            os << "        " << cpfx << "_destroy(&tmp);\n";
-            os << "        omni_buffer_destroy(buf);\n";
-            os << "        return;\n";
-            os << "    }\n";
-            os << "    omni_buffer_destroy(buf);\n";
-            os << "    " << tname << "_clear(self);\n";
-            os << "    self->value." << branch.name << " = tmp;\n";
+            if (trivial) {
+                // 纯标量/enum/普通嵌套 struct/topic：先值拷贝到栈上临时变量，
+                // 再清理旧分支并赋值，自别名安全且无需临时 Buffer。
+                os << "    tmp = *value;\n";
+                os << "    " << tname << "_clear(self);\n";
+                os << "    self->value." << branch.name << " = tmp;\n";
+            } else {
+                os << "    " << cpfx << "_init(&tmp);\n";
+                os << "    buf = omni_buffer_create();\n";
+                os << "    if (!buf) { " << cpfx << "_destroy(&tmp); return; }\n";
+                os << "    if (!" << cpfx << "_serialize(value, buf)) {\n";
+                os << "        " << cpfx << "_destroy(&tmp);\n";
+                os << "        omni_buffer_destroy(buf);\n";
+                os << "        return;\n";
+                os << "    }\n";
+                // 生成的 serialize 已显式返回 int；这里再检查 buffer error，确保
+                // 即使实现返回成功但已标记未知 tag 等错误，也不会在 deserialize
+                // 清除 error 后被误当成成功并覆盖旧分支。
+                os << "    if (omni_buffer_error(buf) != 0) {\n";
+                os << "        " << cpfx << "_destroy(&tmp);\n";
+                os << "        omni_buffer_destroy(buf);\n";
+                os << "        return;\n";
+                os << "    }\n";
+                os << "    if (!" << cpfx << "_deserialize(&tmp, buf)) {\n";
+                os << "        " << cpfx << "_destroy(&tmp);\n";
+                os << "        omni_buffer_destroy(buf);\n";
+                os << "        return;\n";
+                os << "    }\n";
+                os << "    omni_buffer_destroy(buf);\n";
+                os << "    " << tname << "_clear(self);\n";
+                os << "    self->value." << branch.name << " = tmp;\n";
+            }
         } else {
             os << "    " << tname << "_clear(self);\n";
             os << "    self->value." << branch.name << " = value;\n";
