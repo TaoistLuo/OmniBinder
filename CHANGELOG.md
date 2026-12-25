@@ -19,6 +19,7 @@ OmniBinder 版本变更记录。版本号遵循语义化版本；协议版本独
 - **IDL 新增 `enum` 与 tagged union**：enum 支持可选底层整数类型（默认 int32，支持 int8～uint32）、显式/自动递增值、负数与范围校验；union 必须绑定含 0 值成员的 enum，分支覆盖所有值类型（含数组、struct/topic、嵌套 union），提供按值环/重复/非法 tag 等语义校验与跨文件 import 可见性检查。
 - **生成 C++11 RAII union 与 C tagged union 完整 API**：C++ 使用 `std::aligned_storage`/placement new 管理活跃分支，生成拷贝/移动/析构、`clear/tag/is_*/set_*`、`serialize/deserialize`；C 生成 `pkg_Union_init/destroy/clear/is_*/set_*/tag_name/serialize/deserialize` 与 enum 整数 typedef/常量，支持 `array<enum>`、`array<union>` 与 union 嵌套。C 生成的 struct/topic/union/array `*_serialize` 统一返回 int（1/0），逐层传播嵌套失败，并通过新增的 `omni_buffer_write_ok()` 检测底层写入失败；setter 先深拷贝再替换旧分支（自别名安全）。
 - **omni-cli JSON/工具链支持 enum/union**：enum 接受名称或整数、已知值输出名称/未知值保留数字；union JSON 为单键对象或 `{}`（Unset），多键/未知分支报错；`type_resolver`、`type_codec`、`pre-code`、`sub`/`watch` 解析路径同步支持。枚举 type hash 不含值列表，union hash 包含绑定 enum 与分支签名。
+- **enum/union 打磨与边界修复**：C++ union 改用全限定枚举类型，修复 enum 或 union 命名为 `Tag` 时生成的代码无法编译；新增 `get_<branch>()` 受检指针访问器（未激活返回 `nullptr`，不修改对象）；enum 默认构造/C `_init` 改用首个声明成员的值（含嵌套 struct/topic/union 递归默认值）；union tag 支持 `MEMBER`、`Enum.MEMBER`、`pkg.Enum.MEMBER`/`pkg.MEMBER` 限定形式并校验限定前缀；idlc 检测 C 枚举常量名跨声明/大小写折叠碰撞并给出双方来源。
 
 ### 验证
 

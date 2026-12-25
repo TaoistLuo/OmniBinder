@@ -215,6 +215,37 @@ TEST(IdlEnumUnionGeneratedTest, CppEnvelopeAndTopicWithArrayOfUnionAndEnum) {
     EXPECT_NE(status_topic_hash, 0u);
 }
 
+TEST(IdlEnumUnionGeneratedTest, CppCheckedAccessorsAndEnumDefaults) {
+    eudemo::Payload p;
+    EXPECT_EQ(p.get_code(), nullptr);
+    EXPECT_EQ(p.get_text(), nullptr);
+    EXPECT_EQ(p.get_severity(), nullptr);
+    EXPECT_EQ(p.tag(), eudemo::Payload::Tag::PAYLOAD_UNSET);
+    const eudemo::Payload& cp = p;
+    EXPECT_EQ(cp.get_code(), nullptr);
+    EXPECT_EQ(cp.get_severity(), nullptr);
+    // 非 0 首值的枚举默认构造取第一个声明值，而不是未声明的 static_cast(0)
+    EXPECT_EQ(static_cast<int>(cp.severity()), 3);
+    EXPECT_EQ(p.tag(), eudemo::Payload::Tag::PAYLOAD_UNSET);
+    p.set_code(7);
+    ASSERT_NE(p.get_code(), nullptr);
+    EXPECT_EQ(*p.get_code(), 7);
+    EXPECT_EQ(p.get_text(), nullptr);
+    p.set_severity(eudemo::Severity::SEV_HIGH);
+    ASSERT_NE(p.get_severity(), nullptr);
+    EXPECT_EQ(static_cast<int>(*p.get_severity()), 9);
+    EXPECT_EQ(p.get_code(), nullptr);
+    const eudemo::Payload& active = p;
+    ASSERT_NE(active.get_severity(), nullptr);
+    EXPECT_EQ(*active.get_severity(), eudemo::Severity::SEV_HIGH);
+
+    eudemo::SeverityBox box;
+    EXPECT_EQ(static_cast<int>(box.severity), 3);
+    EXPECT_EQ(static_cast<int>(box.holder.severity), 3);
+    eudemo::SeverityBox copied(box);
+    EXPECT_EQ(static_cast<int>(copied.severity), 3);
+}
+
 TEST(IdlEnumUnionGeneratedTest, CGeneratedUnionAndEnumRoundtrip) {
     eudemo_Payload p;
     eudemo_Payload_init(&p);
@@ -398,6 +429,13 @@ TEST(IdlEnumUnionGeneratedTest, CGeneratedUnionAndEnumRoundtrip) {
     EXPECT_EQ(eudemo_Payload_is_mode(&mode_branch), 1);
     EXPECT_EQ(mode_branch.value.mode, EUDEMO_MODE_FAULT);
     eudemo_Payload_destroy(&mode_branch);
+
+    // C 侧枚举默认值同样取首个声明值，嵌套 struct 的 _init 递归生效。
+    eudemo_SeverityBox severity_box;
+    eudemo_SeverityBox_init(&severity_box);
+    EXPECT_EQ(static_cast<int>(severity_box.severity), 3);
+    EXPECT_EQ(static_cast<int>(severity_box.holder.severity), 3);
+    eudemo_SeverityBox_destroy(&severity_box);
 
     // enum 作为结构体字段，未知数值同样按底层宽度保留
     omni_buffer_t* enum_raw = omni_buffer_create();

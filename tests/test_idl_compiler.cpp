@@ -2366,6 +2366,8 @@ TEST(IdlCompilerTest, SemanticRejectsInvalidEnumAndUnionDeclarations) {
         { "package demo; enum T { A = 1 } union U : T { int32 a = A; }", "no value 0 member" },
         { "package demo; enum T { U = 0, A = 1 } union U : T { int32 a = 1; }", "enum member identifier" },
         { "package demo; enum T { U = 0, A = 1 } union U : T { int32 a = B; }", "is not a member" },
+        { "package demo; enum T { U = 0, A = 1 } union U : T { int32 a = Other.A; }", "does not refer to bound enum" },
+        { "package demo; enum T { U = 0, A = 1 } union U : T { int32 a = demo.T.other.A; }", "too long" },
         { "package demo; enum T { U = 0, A = 1 } union U : T { int32 a = U; }", "reserved for Unset" },
         { "package demo; enum T { U = 0, A = 1 } union U : T { int32 a = A; int32 b = A; }", "duplicate branch tag value" },
         { "package demo; enum T { U = 0, A = 1, B = 2 } union U : T { int32 a = A; int32 a = B; }", "duplicate branch name" },
@@ -2409,6 +2411,46 @@ TEST(IdlCompilerTest, SemanticAllowsArrayOfUnionAndNestedUnionButRejectsArrayCyc
     EXPECT_EQ(ast.services[0].methods[2].return_type.element_type->custom_kind, CUSTOM_UNION);
 }
 
+TEST(IdlCompilerTest, ParserAcceptsQualifiedUnionTags) {
+    const std::string source =
+        "package demo;\n"
+        "enum T : uint8 { U = 0, A = 1, B = 2, C = 3 }\n"
+        "union U : T {\n"
+        "    int32 a = T.A;\n"
+        "    int32 b = demo.T.B;\n"
+        "    int32 c = demo.C;\n"
+        "}\n";
+    AstFile ast;
+    ParseContext ctx;
+    std::string error;
+    ASSERT_TRUE(parseAndValidate(source, ast, ctx, error)) << error;
+    ASSERT_EQ(ast.unions.size(), 1u);
+    ASSERT_EQ(ast.unions[0].branches.size(), 3u);
+    EXPECT_EQ(ast.unions[0].branches[0].tag_qualifier, "T");
+    EXPECT_EQ(ast.unions[0].branches[0].tag_member, "A");
+    EXPECT_EQ(ast.unions[0].branches[0].tag_value, 1);
+    EXPECT_EQ(ast.unions[0].branches[1].tag_qualifier, "demo.T");
+    EXPECT_EQ(ast.unions[0].branches[1].tag_member, "B");
+    EXPECT_EQ(ast.unions[0].branches[1].tag_value, 2);
+    EXPECT_EQ(ast.unions[0].branches[2].tag_qualifier, "demo");
+    EXPECT_EQ(ast.unions[0].branches[2].tag_member, "C");
+    EXPECT_EQ(ast.unions[0].branches[2].tag_value, 3);
+}
+
+TEST(IdlCompilerTest, SemanticRejectsCEnumConstantNameCollisions) {
+    const char* cases[] = {
+        "package demo; enum A_B : uint8 { C = 0 } enum A : uint8 { B_C = 1 }",
+        "package demo; enum Mode : uint8 { A = 0 } enum MODE : uint8 { A = 1 }"
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        AstFile ast;
+        ParseContext ctx;
+        std::string error;
+        EXPECT_FALSE(parseAndValidate(cases[i], ast, ctx, error)) << cases[i];
+        EXPECT_NE(error.find("C enum constant name collision"), std::string::npos) << error;
+    }
+}
+
 TEST(IdlCompilerTest, SemanticEnumUnionMultiFileImportClosureAndVisibility) {
     const std::string dir = "/tmp/omni-idlc_test_enum_union_files";
     removeTree(dir);
@@ -2429,7 +2471,7 @@ TEST(IdlCompilerTest, SemanticEnumUnionMultiFileImportClosureAndVisibility) {
         "import \"a_tag.bidl\";\n"
         "import \"b_type.bidl\";\n"
         "import \"common.bidl\";\n"
-        "union RemoteU : common.RemoteTag { common.Data data = REMOTE_DATA; }\n"
+        "union RemoteU : common.RemoteTag { common.Data data = common.RemoteTag.REMOTE_DATA; }\n"
         "struct Holder { ATag tag; BData data; RemoteU remote; array<BData> list; }\n");
     writeTextFile(dir + "/good.bidl",
         "package demo;\n"
@@ -2449,6 +2491,17 @@ TEST(IdlCompilerTest, SemanticEnumUnionMultiFileImportClosureAndVisibility) {
         ASSERT_TRUE(validateSemantics(ast, ctx, error)) << error;
         ASSERT_EQ(ctx.loaded_packages["demo"].enums.size(), 1u);
         ASSERT_EQ(ctx.loaded_packages["demo"].unions.size(), 3u);
+        bool found_remote = false;
+        for (size_t i = 0; i < ctx.loaded_packages["demo"].unions.size(); ++i) {
+            const UnionDef& un = ctx.loaded_packages["demo"].unions[i];
+            if (un.name == "RemoteU") {
+                found_remote = true;
+                ASSERT_EQ(un.branches.size(), 1u);
+                EXPECT_EQ(un.branches[0].tag_qualifier, "common.RemoteTag");
+                EXPECT_EQ(un.branches[0].tag_value, 1);
+            }
+        }
+        EXPECT_TRUE(found_remote);
     }
 
     // 绑定 enum 来自未 import 的同包文件：文件级可见性必须拒绝
@@ -2598,7 +2651,9 @@ TEST(IdlCompilerTest, CodegenCppAndCEnumUnionPatterns) {
     EXPECT_NE(cpp_h.find("ONLINE = 1"), std::string::npos);
     EXPECT_NE(cpp_h.find("FAULT = 5"), std::string::npos);
     EXPECT_NE(cpp_h.find("class Payload {"), std::string::npos);
-    EXPECT_NE(cpp_h.find("using Tag = PayloadTag;"), std::string::npos);
+    EXPECT_NE(cpp_h.find("using Tag = ::demo::PayloadTag;"), std::string::npos);
+    EXPECT_NE(cpp_h.find("int32_t* get_code() noexcept"), std::string::npos);
+    EXPECT_NE(cpp_h.find("const std::string* get_text() const noexcept"), std::string::npos);
     EXPECT_NE(cpp_h.find("std::aligned_storage<"), std::string::npos);
     EXPECT_NE(cpp_h.find("Payload(const Payload& other);"), std::string::npos);
     EXPECT_NE(cpp_h.find("Payload(Payload&& other) noexcept;"), std::string::npos);
@@ -2623,6 +2678,7 @@ TEST(IdlCompilerTest, CodegenCppAndCEnumUnionPatterns) {
     EXPECT_NE(cpp_c.find("if (!buf.tryReadUint8(tag_value)) return false;"), std::string::npos);
     EXPECT_NE(cpp_c.find("default: return false;"), std::string::npos);
     EXPECT_NE(cpp_c.find("enum_value_0"), std::string::npos);
+    EXPECT_NE(cpp_c.find("case ::demo::PayloadTag::PAYLOAD_CODE:"), std::string::npos);
 
     EXPECT_NE(c_h.find("typedef uint8_t demo_Mode;"), std::string::npos);
     EXPECT_NE(c_h.find("DEMO_MODE_OFFLINE = 0,"), std::string::npos);
@@ -2643,6 +2699,53 @@ TEST(IdlCompilerTest, CodegenCppAndCEnumUnionPatterns) {
     EXPECT_NE(c_c.find("omni_buffer_mark_error(buf, OMNI_ERR_SERIALIZE)"), std::string::npos);
     EXPECT_NE(c_c.find("demo_Payload_set_text"), std::string::npos);
     EXPECT_NE(c_c.find("case DEMO_PAYLOADTAG_PAYLOAD_DATA:"), std::string::npos);
+}
+
+TEST(IdlCompilerTest, CodegenCppTagNamedTypesCompile) {
+    struct Case {
+        const char* source;
+        const char* base;
+        const char* needle;
+        const char* absent;
+    };
+    const Case cases[] = {
+        { "package demo; enum Tag : uint8 { UNSET = 0, VALUE = 1 } "
+          "union Payload : Tag { int32 value = VALUE; }",
+          "enum_tag", "using Tag = ::demo::Tag;", NULL },
+        { "package demo; enum Kind : uint8 { UNSET = 0, VALUE = 1 } "
+          "union Tag : Kind { int32 value = VALUE; }",
+          "union_tag", "class Tag {", "using Tag =" }
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        AstFile ast;
+        ParseContext ctx;
+        std::string error;
+        ASSERT_TRUE(parseAndValidate(cases[i].source, ast, ctx, error)) << error;
+        const std::string dir = std::string("/tmp/omni-idlc_test_tag_names_") + cases[i].base;
+        removeTree(dir);
+        ensureDir(dir);
+        CppCodeGen cpp_gen;
+        CCodeGen c_gen;
+        ASSERT_TRUE(cpp_gen.generate(ast, dir, cases[i].base, ctx));
+        ASSERT_TRUE(c_gen.generate(ast, dir, cases[i].base, ctx));
+        const std::string header = readFile(dir + "/" + cases[i].base + ".h");
+        EXPECT_NE(header.find(cases[i].needle), std::string::npos);
+        if (cases[i].absent != NULL) {
+            EXPECT_EQ(header.find(cases[i].absent), std::string::npos);
+        }
+#if defined(OMNI_SOURCE_DIR) && defined(OMNI_TEST_CXX) && defined(OMNI_TEST_CC)
+        const std::string cpp_cmd = std::string(OMNI_TEST_CXX) +
+            " -std=c++11 -Wall -Wextra -Wpedantic -Werror -I \"" + OMNI_SOURCE_DIR +
+            "/include\" -I \"" + dir + "\" -c \"" + dir + "/" + cases[i].base + ".cpp\" -o \"" +
+            dir + "/" + cases[i].base + ".o\"";
+        ASSERT_EQ(system(cpp_cmd.c_str()), 0) << cpp_cmd;
+        const std::string c_cmd = std::string(OMNI_TEST_CC) +
+            " -std=c11 -Wall -Wextra -Wpedantic -Werror -I \"" + OMNI_SOURCE_DIR +
+            "/include\" -I \"" + dir + "\" -c \"" + dir + "/" + cases[i].base + ".c\" -o \"" +
+            dir + "/" + cases[i].base + "_c.o\"";
+        ASSERT_EQ(system(c_cmd.c_str()), 0) << c_cmd;
+#endif
+    }
 }
 
 TEST(IdlCompilerTest, CodegenOrdersArrayOnlyUnionAndStructDependencies) {

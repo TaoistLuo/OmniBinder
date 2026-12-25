@@ -533,7 +533,8 @@ C handler typedefs are `void`-returning with out parameters (`<pkg>_<Service>_<s
 - by-value cycles among struct/topic/union are rejected, including qualified cross-package cycles; `array<T>` is a container edge and does not itself form a by-value cycle
 - valid forward struct dependencies are ordered before code generation
 - enums need at least one value, unique value names/numbers, and valid non-keyword identifiers; auto-increment must stay in the underlying range; negative values require a signed underlying type
-- a union must explicitly bind an existing enum with a value-0 member; it needs at least one uniquely named branch; each tag must be an enum member identifier (numeric tags are rejected), non-zero, and unique in the union
+- generated C enum constant names (`<PKG>_<ENUM>_<VALUE>`, uppercase with `_` separators) must be unique across every package loaded by one compiler invocation; if underscores or case folding make two constants collide, idlc reports both declarations before generating an uncompilable C header
+- a union must explicitly bind an existing enum with a value-0 member; it needs at least one uniquely named branch; each tag must be a member of the bound enum (`MEMBER`, `Enum.MEMBER`, `pkg.Enum.MEMBER`/`pkg.MEMBER`; a qualifier must name the bound enum; numeric literals are rejected), non-zero, and unique in the union
 - union branches cannot be void or a service; the bound enum, branch types and every referenced same-package/cross-package declaration must be inside the file's import closure
 
 ## 9. ID generation rules
@@ -778,11 +779,15 @@ enum {
 
 C constant naming rule: `<PKG>_<ENUM>_<VALUE>`; replace non-alphabetic/non-digit characters in each component with `_`, uppercase all ASCII letters, and join with `_` (example: package `demo`, enum `Mode`, value `ONLINE` -> `DEMO_MODE_ONLINE`). C enums are integer typedefs: no `struct` prefix for fields and no init/destroy functions.
 
+C constants live in the global identifier namespace. idlc checks generated-name collisions across all loaded packages (multiple inputs and import closures) and reports them explicitly; packages compiled in separate invocations whose headers are later included in one translation unit must still avoid collisions.
+
 > ISO C requires enum constants to be representable as `int`. For `uint32` values above `2147483647`, the value is emitted as an underlying-typed constant macro (for example `#define DEMO_E_MAX ((uint32_t)4294967295u)`) and omitted from the `enum` block; values that fit `int` remain `enum { ... }` constants. Negative `int32` minimum values still emit `-2147483648`. This is clean under `-std=c99 -Wall -Wextra -pedantic -Werror` and preserves `uint32` tag/switch/comparison semantics.
 
 ### 12.2 Enum usage
 
-An enum works as a struct/topic field, `array<enum>` element (including nested arrays), method parameter and return type. C++ passes enum by value and default-initializes fields to `static_cast<Enum>(0)`; C treats it as an integer scalar. C array element types are the enum typedef and serialize using the underlying width.
+An enum works as a struct/topic field, `array<enum>` element (including nested arrays), method parameter and return type. C++ passes enum by value; C treats it as an integer scalar. C array element types are the enum typedef and serialize using the underlying width.
+
+The default value of an enum field or union enum branch is the value of the enum's **first declared member** (no longer a fixed `static_cast<Enum>(0)`, so enums without a zero member do not default to an undeclared number). C++ constructors, union activation and inactive const defaults follow this rule; C `_init` assigns the first value to enum fields and recursively calls nested struct/topic/union `_init` so nested enum fields get the same default. Deserialization still overwrites defaults with wire values and preserves unknown values.
 
 ### 12.3 Union syntax and semantics
 
@@ -801,7 +806,7 @@ union Payload : PayloadTag {
 ```
 
 - Explicit `union Name : EnumName { ... }` is required; the bound enum may be same-package or qualified (`pkg.Enum`).
-- Each branch is `<type> <branchName> = <ENUM_MEMBER>;`; the tag must be an enum member identifier (numeric literals are rejected at parse time).
+- Each branch is `<type> <branchName> = <TAG>;`. `<TAG>` may be `MEMBER`, `Enum.MEMBER`, or `pkg.Enum.MEMBER` (`pkg.MEMBER` is also accepted); a qualifier must match the bound enum or a semantic error is reported; numeric literals are rejected at parse time.
 - At least one branch; branch names are unique, non-keyword, and cannot collide with generated fixed members (`serialize`/`deserialize`/`clear`/`tag`/`Tag`, `is_*`/`set_*` prefixes, or the union name itself).
 - The bound enum must have a member with value 0 (reserved for Unset); that 0 member cannot be bound to a branch. Every tag must be a member of the bound enum and tag numbers must be unique within the union.
 - Branch types may be any value type: integer/float/bool, enum, string, bytes, struct/topic, `array<T>` (nested allowed), or another union; void and service are rejected.
@@ -822,12 +827,12 @@ union Payload : PayloadTag {
 
 ### 12.5 Generated C++ API
 
-The bound enum is emitted as its own `enum class PayloadTag : std::uint8_t`; the union class lives in the package namespace and provides `using Tag = PayloadTag;`. C++11 uses `std::aligned_storage` plus placement new with manual lifetime for the active branch (not a naive union with all members present). Public API:
+The bound enum is emitted as its own `enum class PayloadTag : std::uint8_t`; the union class lives in the package namespace and normally provides the fully qualified alias `using Tag = ::demo::PayloadTag;`. If the union itself is named `Tag` (C++ forbids a nested type with the enclosing class name), that alias is omitted and methods use the fully qualified enum type directly; an enum named `Tag` still works. C++11 uses `std::aligned_storage` plus placement new with manual lifetime for the active branch (not a naive union with all members present). Public API:
 
 ```cpp
 class Payload {
 public:
-    using Tag = PayloadTag;
+    using Tag = ::demo::PayloadTag;
     Payload();                                  // Unset
     Payload(const Payload&);
     Payload(Payload&&) noexcept;
@@ -838,17 +843,20 @@ public:
     Tag tag() const;
 
     bool is_code() const noexcept;
+    int32_t* get_code() noexcept;               // checked access: nullptr if inactive, does not mutate
+    const int32_t* get_code() const noexcept;
     int32_t& code();                            // clears and default-constructs branch if inactive
     const int32_t& code() const;                // inactive: static default, object unchanged
     void set_code(const int32_t& value);        // temp-copies, clears old branch, move-activates (self-alias safe)
 
-    // Every branch gets is_<name>/<name>()/set_<name>
+    // Every branch gets is_<name>/get_<name>/<name>()/set_<name>
     bool serialize(omnibinder::Buffer& buf) const;
     bool deserialize(omnibinder::Buffer& buf);
 };
 ```
 
 - Copy/move construction and assignment copy/move the active branch; destructor/`clear()` destroys only the active branch and resets the tag to 0.
+- Prefer `get_<name>()` when reading a branch (no activation, returns `nullptr` when inactive) instead of accidentally calling `<name>()` on a non-const object and silently activating another branch; enum branch activation and inactive const defaults use the enum's first declared value.
 - Setters are self-alias safe (`p.set_text(p.text())`): they construct `T tmp(value)` on the stack, then `clear()` and move-construct into storage. If `serialize` fails it restores the original buffer write cursor (`setWritePosition(start)`) and leaves the object tag unchanged.
 - `std::vector<Payload>` is default-constructible/copyable/movable; `array<union>` generates `std::vector<Payload>`. Struct/union recursion uses `.serialize/.deserialize`; enums use underlying integer `writeUint8/tryReadUint8`, etc.
 - Union parameters/returns and topic fields work like ordinary structs; failures propagate as `ERR_SERIALIZE` / `ERR_DESERIALIZE`.
@@ -874,7 +882,7 @@ typedef struct demo_Payload {
 Branch member representation: primitives/enums are direct fields; string is `char*`; bytes is `struct { uint8_t* data; uint32_t len; } <name>;`; struct/topic/union is the generated type (by value); `array<T>` is the generated array struct type. Generated functions (`<pkg>_<Union>` prefix):
 
 ```c
-void demo_Payload_init(demo_Payload* self);                 // memset, tag=0
+void demo_Payload_init(demo_Payload* self);                 // zero, tag=0; enum first values / nested defaults
 void demo_Payload_destroy(demo_Payload* self);              // release based on current tag
 void demo_Payload_clear(demo_Payload* self);                // release active branch, tag=0
 int  demo_Payload_is_code(const demo_Payload* self);

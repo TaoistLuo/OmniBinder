@@ -70,9 +70,11 @@ struct TypeRef {
     // 未校验的 AST 保持 CUSTOM_UNKNOWN，旧版 struct 生成行为不受影响。
     CustomTypeKind custom_kind;
     PrimitiveType  enum_underlying; // TYPE_CUSTOM 且 custom_kind==CUSTOM_ENUM 时有效
+    int64_t        enum_first_value; // 枚举第一个声明值，用于生成默认构造值
     
     TypeRef() : primitive(TYPE_VOID), element_type(NULL)
-              , custom_kind(CUSTOM_UNKNOWN), enum_underlying(TYPE_INT32) {}
+              , custom_kind(CUSTOM_UNKNOWN), enum_underlying(TYPE_INT32)
+              , enum_first_value(0) {}
     ~TypeRef() { delete element_type; }
     
     /* @brief 拷贝构造函数
@@ -86,6 +88,7 @@ struct TypeRef {
         , element_type(other.element_type ? new TypeRef(*other.element_type) : NULL)
         , custom_kind(other.custom_kind)
         , enum_underlying(other.enum_underlying)
+        , enum_first_value(other.enum_first_value)
     {}
     
     /* @brief 赋值运算符
@@ -100,6 +103,7 @@ struct TypeRef {
             package_name = other.package_name;
             custom_kind = other.custom_kind;
             enum_underlying = other.enum_underlying;
+            enum_first_value = other.enum_first_value;
             delete element_type;
             element_type = other.element_type ? new TypeRef(*other.element_type) : NULL;
         }
@@ -153,6 +157,7 @@ struct UnionBranchDef {
     TypeRef     type;
     std::string name;
     std::string tag_member; // 绑定 enum 的成员名
+    std::string tag_qualifier; // 可选的限定前缀（pkg、Enum 或 pkg.Enum）
     int64_t     tag_value;  // 校验阶段由 tag_member 解析
 
     UnionBranchDef() : tag_value(0) {}

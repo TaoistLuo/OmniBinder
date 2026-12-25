@@ -599,7 +599,8 @@ int demo_SensorService_proxy_subscribe_sensor_update(
 - 禁止按值递归环（struct/topic/union 之间，包括跨包限定类型）；`array<T>` 是容器边，不构成按值环
 - 合法的前向 struct 依赖会在生成前按依赖顺序排列
 - enum 至少一个值，值名/数值唯一，值必须是合法且非关键字标识符；自动递增必须落在底层类型范围内；负数只允许有符号底层类型
-- union 必须显式绑定已存在的 enum，且该 enum 必须有值 0 成员；至少一个分支，分支名唯一；每个 tag 必须是绑定 enum 的成员名（数字字面量报错），tag 值非 0 且 union 内唯一
+- 同一编译调用加载的全部包中，生成的 C 枚举常量名（`<PKG>_<ENUM>_<VALUE>` 大写拼接）必须唯一；若两个枚举/值因下划线或大小写折叠产生同名常量，idlc 在生成前报出冲突双方，而不是产出无法编译的 C 头文件
+- union 必须显式绑定已存在的 enum，且该 enum 必须有值 0 成员；至少一个分支，分支名唯一；每个 tag 必须是绑定 enum 的成员（支持 `MEMBER`、`Enum.MEMBER`、`pkg.Enum.MEMBER`/`pkg.MEMBER`，限定前缀必须指向绑定 enum；数字字面量报错），tag 值非 0 且 union 内唯一
 - union 分支不能是 void 或 service；绑定 enum、分支类型和引用它们的同包/跨包声明都必须位于当前文件的 import 闭包内
 
 ## 9. ID 生成规则
@@ -855,11 +856,15 @@ enum {
 
 C 常量名派生规则：`<PKG>_<ENUM>_<VALUE>`，三段分别把原标识符中的非字母数字字符替换为 `_` 并全部转为 ASCII 大写，再用 `_` 连接。例如 package `demo`、enum `Mode`、值 `ONLINE` 得到 `DEMO_MODE_ONLINE`。C enum 为整数 typedef，字段访问不需要 `struct` 前缀，也不生成 init/destroy 函数。
 
+C 常量处于全局标识符空间。idlc 会在所有已加载包（含多输入文件/import 闭包）范围内检查生成名冲突并明确报错；分次独立编译的包若之后被同一翻译单元同时 include，仍需自行避免名称碰撞。
+
 > C 标准要求 `enum` 枚举常量可表示为 `int`。当底层类型为 `uint32` 且值大于 `2147483647` 时，该值不放进 `enum`，而是生成底层类型正确的常量宏（如 `#define DEMO_E_MAX ((uint32_t)4294967295u)`）；其余可放入 `int` 的值仍生成 `enum { ... }` 常量。负的 `int32` 最小值仍直接生成 `-2147483648`。这样在 `-std=c99 -Wall -Wextra -pedantic -Werror` 下也无枚举范围告警，且 tag/switch/比较均保持 `uint32` 类型语义。
 
 ### 12.2 enum 作为字段/数组/参数
 
-enum 可作 struct/topic 字段、`array<enum>` 元素（含嵌套数组）、方法参数和返回值。C++ 中 enum 按值传递，默认构造为 `static_cast<Enum>(0)`；C 中为整数标量。`array<enum>` 的 C 数组结构体元素是 enum typedef，序列化按底层整数宽度。
+enum 可作 struct/topic 字段、`array<enum>` 元素（含嵌套数组）、方法参数和返回值。C++ 中 enum 按值传递，C 中为整数标量。`array<enum>` 的 C 数组结构体元素是 enum typedef，序列化按底层整数宽度。
+
+enum 字段/union 枚举分支的默认值取该 enum **第一个声明成员的值**（不再固定 `static_cast<Enum>(0)`，因此无 0 值成员的 enum 也不会默认落入未声明数值）。C++ 构造函数、union 激活/const 未激活默认值按此生成；C 的 `_init` 对当前层 enum 字段赋首值，并递归调用嵌套 struct/topic/union 的 `_init` 使内部 enum 字段得到同样默认值。反序列化仍按 wire 数值覆盖默认值并保留未知数值。
 
 ### 12.3 union 语法与语义
 
@@ -878,7 +883,7 @@ union Payload : PayloadTag {
 ```
 
 - 必须显式写 `union Name : EnumName { ... }`；绑定 enum 可以是同包或限定的 `pkg.Enum`。
-- 每个分支语法为 `<type> <branchName> = <ENUM_MEMBER>;`，tag 只能写枚举成员标识符；写数字字面量在解析阶段报错。
+- 每个分支语法为 `<type> <branchName> = <TAG>;`。`<TAG>` 可为 `MEMBER`、`Enum.MEMBER`、`pkg.Enum.MEMBER`（也接受 `pkg.MEMBER`）；限定前缀必须与绑定 enum 一致，否则报语义错误；纯数字字面量在解析阶段报错。
 - 至少一个分支，分支名唯一且不能是语言关键字或与生成的固定成员（`serialize`/`deserialize`/`clear`/`tag`/`Tag`、`is_*`/`set_*` 前缀、union 自身名字）冲突。
 - 绑定 enum 必须存在数值为 0 的成员（保留给 Unset）；0 值成员不能绑定到分支。每个分支 tag 必须是绑定 enum 的成员，tag 数值在 union 内唯一。
 - 分支类型支持所有值类型：整数/浮点/bool、enum、string、bytes、struct/topic、`array<T>`（含嵌套数组）、嵌套 union；禁止 void 和 service。
@@ -899,12 +904,12 @@ union Payload : PayloadTag {
 
 ### 12.5 生成的 C++ API
 
-绑定 enum 独立生成 `enum class PayloadTag : std::uint8_t`；union 类位于 package namespace 且提供 `using Tag = PayloadTag;`。C++11 实现使用 `std::aligned_storage` + placement new 手动管理当前活跃分支（不是所有分支成员并存的 union），成员名避开 C++ 关键字。公开接口：
+绑定 enum 独立生成 `enum class PayloadTag : std::uint8_t`；union 类位于 package namespace，通常提供全限定别名 `using Tag = ::demo::PayloadTag;`。若 union 自身名为 `Tag`（C++ 不允许类内嵌套同名类型），则省略该别名，方法直接使用全限定枚举类型；枚举自身名为 `Tag` 时仍可正常生成。C++11 实现使用 `std::aligned_storage` + placement new 手动管理当前活跃分支（不是所有分支成员并存的 union），成员名避开 C++ 关键字。公开接口：
 
 ```cpp
 class Payload {
 public:
-    using Tag = PayloadTag;
+    using Tag = ::demo::PayloadTag;
     Payload();                                  // Unset
     Payload(const Payload&);
     Payload(Payload&&) noexcept;
@@ -915,17 +920,20 @@ public:
     Tag tag() const;
 
     bool is_code() const noexcept;
+    int32_t* get_code() noexcept;               // 受检访问：未激活返回 nullptr，不修改对象
+    const int32_t* get_code() const noexcept;
     int32_t& code();                            // 未激活时 clear + 默认构造并激活
     const int32_t& code() const;                // 未激活返回静态默认值，不修改对象
     void set_code(const int32_t& value);        // 先临时拷贝再清理旧分支并 move 激活（自别名安全）
 
-    // 每个分支同理生成 is_<name>/<name>()/set_<name>
+    // 每个分支同理生成 is_<name>/get_<name>/<name>()/set_<name>
     bool serialize(omnibinder::Buffer& buf) const;
     bool deserialize(omnibinder::Buffer& buf);
 };
 ```
 
 - 拷贝/移动构造与赋值按当前 tag 复制/移动活跃分支；析构/`clear()` 只析构活跃分支并将 tag 置 0。
+- 推荐读取分支时先 `get_<name>()`（不激活，未激活返回 `nullptr`），避免在非 const 对象上误用 `<name>()` 静默 clear 并激活另一个分支；enum 分支默认激活值/未激活 const 默认值取 enum 首个成员值。
 - setter 自别名（如 `p.set_text(p.text())`）安全：先在栈上构造 `T tmp(value)`，再 `clear()` 并用 move 构造写入 storage。`serialize` 失败时恢复调用前的缓冲写游标（`setWritePosition(start)`），对象 tag 不变。
 - `std::vector<Payload>` 可默认构造/拷贝/移动，`array<union>` 直接生成 `std::vector<Payload>`；struct/union 递归字段使用 `.serialize/.deserialize`，enum 使用底层整数 `writeUint8/tryReadUint8` 等。
 - 方法参数/返回值、topic 字段中的 union 与普通 struct 一样生成；失败返回 `ERR_SERIALIZE` / `ERR_DESERIALIZE`。
@@ -951,7 +959,7 @@ typedef struct demo_Payload {
 分支 C 成员：primitive/enum 直接字段；string `char*`；bytes `struct { uint8_t* data; uint32_t len; } <name>;`；struct/topic/union 对应生成类型（按值）；`array<T>` 对应生成的数组结构体类型。生成的函数（`<pkg>_<Union>` 前缀）：
 
 ```c
-void demo_Payload_init(demo_Payload* self);                 // memset，tag=0
+void demo_Payload_init(demo_Payload* self);                 // 清零，tag=0；enum 字段首值/嵌套类型默认值
 void demo_Payload_destroy(demo_Payload* self);              // 按当前 tag 释放
 void demo_Payload_clear(demo_Payload* self);                // 按当前 tag 释放并将 tag 置 0
 int  demo_Payload_is_code(const demo_Payload* self);

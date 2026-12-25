@@ -269,6 +269,19 @@ static void emitInitDestroy(std::ostream& os, const std::string& tname,
                             const std::vector<FieldDef>& fields, const std::string& pkg) {
     os << "void " << tname << "_init(" << tname << "* self) {\n";
     os << "    memset(self, 0, sizeof(*self));\n";
+    for (size_t j = 0; j < fields.size(); ++j) {
+        const FieldDef& f = fields[j];
+        if (isCEnumType(f.type)) {
+            // 枚举默认值取第一个声明值，避免无 0 值成员时默认对象落入未声明数值。
+            os << "    self->" << f.name << " = (" << cTypeName(f.type, pkg) << ")"
+               << f.type.enum_first_value << "LL;\n";
+        } else if (!f.type.isArray() && f.type.primitive == TYPE_CUSTOM) {
+            // 嵌套 struct/topic/union 也执行初始化，使内部枚举字段获得同样的默认值。
+            const std::string cpkg = f.type.package_name.empty() ? pkg : f.type.package_name;
+            os << "    " << cpkg << "_" << f.type.custom_name << "_init(&self->"
+               << f.name << ");\n";
+        }
+    }
     os << "}\n\n";
 
     os << "void " << tname << "_destroy(" << tname << "* self) {\n";

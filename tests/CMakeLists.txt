@@ -253,6 +253,7 @@ target_link_libraries(test_idl_compiler PRIVATE gtest gtest_main)
 target_compile_definitions(test_idl_compiler PRIVATE
     OMNI_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
     OMNI_TEST_CC="${CMAKE_C_COMPILER}"
+    OMNI_TEST_CXX="${CMAKE_CXX_COMPILER}"
 )
 if(TARGET omni-idlc)
     target_compile_definitions(test_idl_compiler PRIVATE

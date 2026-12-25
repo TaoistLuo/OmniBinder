@@ -516,8 +516,30 @@ bool Parser::parseUnion(AstFile& ast) {
                            "not a numeric literal or other token");
             break;
         }
-        branch.tag_member = current_.value;
+        // 支持 MEMBER、Enum.MEMBER、pkg.Enum.MEMBER（以及 pkg.MEMBER 简写）；
+        // 限定前缀交由语义校验确认确实指向绑定的 enum。
+        std::vector<std::string> tag_parts;
+        tag_parts.push_back(current_.value);
         current_ = lexer_.nextToken();
+        while (!has_error_ && current_.type == TOK_DOT) {
+            current_ = lexer_.nextToken();
+            if (current_.type != TOK_IDENTIFIER) {
+                errorAtCurrent("Expected enum member identifier after '.' in union branch tag");
+                break;
+            }
+            tag_parts.push_back(current_.value);
+            if (tag_parts.size() > 3) {
+                error("Union branch tag qualifier is too long (expected MEMBER, Enum.MEMBER or pkg.Enum.MEMBER)");
+                break;
+            }
+            current_ = lexer_.nextToken();
+        }
+        if (has_error_) break;
+        branch.tag_member = tag_parts.back();
+        for (size_t k = 0; k + 1 < tag_parts.size(); ++k) {
+            if (k > 0) branch.tag_qualifier += ".";
+            branch.tag_qualifier += tag_parts[k];
+        }
         expect(TOK_SEMICOLON);
         if (has_error_) break;
         def.branches.push_back(branch);
