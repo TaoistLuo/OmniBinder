@@ -231,6 +231,7 @@ bool CppCodeGen::generate(const AstFile& ast, const std::string& output_dir,
                           const std::string& filename, const ParseContext& context) {
     pkg_ = ast.package_name;
     context_ = &context;
+    ast_ = &ast;
 
     std::string header_path = output_dir + "/" + filename + ".h";
     std::string source_path = output_dir + "/" + filename + ".cpp";
@@ -415,6 +416,37 @@ void CppCodeGen::genTopic(const TopicDef& t, const AstFile& ast, std::ostream& o
     os << "\n    static const uint32_t TOPIC_ID = 0x" << std::hex << fnv1a_hash(t.name) << std::dec << "u;\n";
     os << "    static const uint32_t TOPIC_IDL_HASH = 0x" << std::hex << computeTopicHash(t, ast, *context_) << std::dec << "u;\n";
     emitStructCtorAndDecls(t.name, t.fields, os);
+
+    os << "struct " << t.name << "Update {\n";
+    if (t.key_type != TYPE_VOID) {
+        os << "    " << cppPrimitiveTypeName(t.key_type) << " " << t.key_name << ";\n";
+    }
+    os << "    std::string publisher_service;\n"
+          "    std::string instance_id;\n"
+          "    uint64_t version;\n"
+          "    bool reset;\n"
+          "    bool snapshot;\n"
+          "    bool snapshot_end;\n"
+          "    bool removed;\n"
+          "    ::" << pkg_ << "::" << t.name << " value;\n\n"
+          "    " << t.name << "Update()\n"
+          "        : ";
+    if (t.key_type != TYPE_VOID) {
+        os << t.key_name << "(0),\n          ";
+    }
+    os << "version(0), reset(false), snapshot(false)\n"
+          "        , snapshot_end(false), removed(false) {}\n"
+          "};\n"
+          "typedef std::function<void(const " << t.name << "Update&)> "
+       << t.name << "Callback;\n\n";
+}
+
+const TopicDef* CppCodeGen::findTopic(const std::string& name) const {
+    if (!ast_) return NULL;
+    for (size_t i = 0; i < ast_->topics.size(); ++i) {
+        if (ast_->topics[i].name == name) return &ast_->topics[i];
+    }
+    return NULL;
 }
 
 void CppCodeGen::genStub(const ServiceDef& svc, std::ostream& os) {
@@ -439,7 +471,21 @@ void CppCodeGen::genStub(const ServiceDef& svc, std::ostream& os) {
     }
 
     for (size_t i = 0; i < svc.publishes.size(); ++i) {
-        os << "    void Broadcast" << svc.publishes[i] << "(const " << svc.publishes[i] << "& msg);\n";
+        const std::string& topic = svc.publishes[i];
+        const TopicDef* t = findTopic(topic);
+        const bool keyed = t && t->key_type != TYPE_VOID;
+        const std::string value_type = (keyed && t->key_name == topic)
+            ? "::" + pkg_ + "::" + topic : topic;
+        os << "    int Publish" << topic << "(";
+        if (keyed) {
+            os << cppPrimitiveTypeName(t->key_type) << " " << t->key_name << ", ";
+        }
+        os << "const " << value_type << "& value);\n";
+        os << "    int Remove" << topic << "(";
+        if (keyed) {
+            os << cppPrimitiveTypeName(t->key_type) << " " << t->key_name;
+        }
+        os << ");\n";
     }
 
     os << "\nprotected:\n";
@@ -472,9 +518,9 @@ void CppCodeGen::genProxy(const ServiceDef& svc, std::ostream& os) {
     }
 
     for (size_t i = 0; i < svc.publishes.size(); ++i) {
-        os << "    void Subscribe" << svc.publishes[i] << "(omnibinder::TopicCallbackMode mode, const std::function<void(const " << svc.publishes[i] << "&)>& callback);\n";
-        os << "    void Subscribe" << svc.publishes[i] << "WithSource(omnibinder::TopicCallbackMode mode, const std::function<void(const std::string& host_id, const std::string& instance_id, const " << svc.publishes[i] << "&)>& callback);\n";
-        os << "    void Subscribe" << svc.publishes[i] << "Instance(const std::string& instance_id, omnibinder::TopicCallbackMode mode, const std::function<void(const std::string&, const std::string&, const " << svc.publishes[i] << "&)>& callback);\n";
+        const std::string& topic = svc.publishes[i];
+        os << "    void Subscribe" << topic << "(const " << topic << "Callback& callback);\n";
+        os << "    void Unsubscribe" << topic << "();\n";
     }
 
     os << "\n    // Proxy 由 runtime start() 自动连接；setInstance() 仅配置目标实例。\n";
@@ -662,6 +708,7 @@ void CppCodeGen::generateSource(const AstFile& ast, std::ostream& os, const std:
                             "Auto-generated OmniBinder C++ definitions",
                             "Generated from OmniBinder IDL for C++ serialization and proxy/stub implementation glue.");
     os << "#include \"" << filename << ".h\"\n";
+    os << "#include <map>\n#include <memory>\n";
     os << "\nnamespace " << pkg_ << " {\n\n";
 
     // 结构体序列化/反序列化
@@ -779,11 +826,41 @@ void CppCodeGen::generateSource(const AstFile& ast, std::ostream& os, const std:
 
         for (size_t pi = 0; pi < svc.publishes.size(); ++pi) {
             const std::string& topic = svc.publishes[pi];
-            uint32_t tid = fnv1a_hash(topic);
-            os << "void " << svc.name << "Stub::Broadcast" << topic << "(const " << topic << "& msg) {\n";
-            os << "    omnibinder::Buffer buf;\n";
-            os << "    if (!msg.serialize(buf)) return;\n";
-            os << "    if (runtime()) runtime()->broadcast(0x" << std::hex << tid << std::dec << "u, buf);\n";
+            const TopicDef* t = findTopic(topic);
+            const bool keyed = t && t->key_type != TYPE_VOID;
+            const std::string value_type = (keyed && t->key_name == topic)
+                ? "::" + pkg_ + "::" + topic : topic;
+            // 局部变量名避开 IDL key 参数名，防止同名遮蔽导致 cast/序列化取错对象。
+            std::string value_buf_name = "_omni_buf";
+            if (keyed && t->key_name == value_buf_name) value_buf_name += "_";
+            os << "int " << svc.name << "Stub::Publish" << topic << "(";
+            if (keyed) {
+                os << cppPrimitiveTypeName(t->key_type) << " " << t->key_name << ", ";
+            }
+            os << "const " << value_type << "& value) {\n";
+            // 内层作用域允许局部变量与 IDL key 参数同名遮蔽，避免生成代码被非法标识符组合卡住。
+            os << "    {\n";
+            os << "        omnibinder::Buffer " << value_buf_name << ";\n";
+            os << "        if (!value.serialize(" << value_buf_name << ")) return static_cast<int>(omnibinder::ErrorCode::ERR_SERIALIZE);\n";
+            os << "        if (!this->runtime()) return static_cast<int>(omnibinder::ErrorCode::ERR_NOT_RUNNING);\n";
+            // key 参数按 IDL 声明命名，必须完全限定 hash 常量，避免合法 key 名
+            // 恰好为 s_<Topic>_topic_idl_hash 时把 key 值误当成 IDL hash。
+            os << "        return this->runtime()->publishTopicKey(\"" << topic << "\", ::"
+               << pkg_ << "::s_" << topic << "_topic_idl_hash, "
+               << (keyed ? "static_cast<uint64_t>(" + t->key_name + ")" : std::string("0u"))
+               << ", " << value_buf_name << ");\n";
+            os << "    }\n";
+            os << "}\n\n";
+
+            os << "int " << svc.name << "Stub::Remove" << topic << "(";
+            if (keyed) {
+                os << cppPrimitiveTypeName(t->key_type) << " " << t->key_name;
+            }
+            os << ") {\n";
+            os << "    if (!this->runtime()) return static_cast<int>(omnibinder::ErrorCode::ERR_NOT_RUNNING);\n";
+            os << "    return this->runtime()->removeTopicKey(\"" << topic << "\", "
+               << (keyed ? "static_cast<uint64_t>(" + t->key_name + ")" : std::string("0u"))
+               << ");\n";
             os << "}\n\n";
         }
 
@@ -835,29 +912,60 @@ void CppCodeGen::generateSource(const AstFile& ast, std::ostream& os, const std:
 
         for (size_t pi = 0; pi < svc.publishes.size(); ++pi) {
             const std::string& topic = svc.publishes[pi];
-            os << "void " << svc.name << "Proxy::Subscribe" << topic << "(omnibinder::TopicCallbackMode mode, const std::function<void(const " << topic << "&)>& callback) {\n";
-            os << "    runtime_.subscribeTopic(omnibinder::TopicSubscriptionSelector::service(service_name_), \"" << topic << "\", s_" << topic << "_topic_idl_hash, mode, [callback](const std::string&, const std::string&, uint32_t, const omnibinder::Buffer& data) {\n";
-            os << "        " << topic << " msg;\n";
-            os << "        omnibinder::Buffer buf(data.data(), data.size());\n";
-            os << "        if (!msg.deserialize(buf)) return;\n";
-            os << "        callback(msg);\n";
-            os << "    }, nullptr);\n}\n\n";
+            const TopicDef* t = findTopic(topic);
+            const bool keyed = t && t->key_type != TYPE_VOID;
+            os << "void " << svc.name << "Proxy::Subscribe" << topic << "(const "
+               << topic << "Callback& callback) {\n";
+            os << "    if (!callback) return;\n";
+            os << "    std::shared_ptr<std::map<std::string, std::map<uint64_t, uint64_t> > > seen(\n";
+            os << "        new std::map<std::string, std::map<uint64_t, uint64_t> >());\n";
+            os << "    runtime_.subscribeTopicKey(\n";
+            os << "        omnibinder::TopicSubscriptionSelector::service(service_name_),\n";
+            os << "        \"" << topic << "\", s_" << topic << "_topic_idl_hash,\n";
+            os << "        [callback, seen](const omnibinder::TopicKeyedUpdate& update,\n";
+            os << "                         const omnibinder::Buffer& data) {\n";
+            os << "            " << topic << "Update out;\n";
+            os << "            out.publisher_service = update.publisher_service;\n";
+            os << "            out.instance_id = update.instance_id;\n";
+            os << "            out.version = update.version;\n";
+            os << "            out.reset = update.reset;\n";
+            os << "            out.snapshot = update.snapshot;\n";
+            os << "            out.snapshot_end = update.snapshot_end;\n";
+            os << "            out.removed = update.removed;\n";
+            if (keyed) {
+                os << "            out." << t->key_name << " = static_cast<"
+                   << cppPrimitiveTypeName(t->key_type) << ">(update.key);\n";
+            }
+            os << "            const std::string source_key = update.publisher_service\n";
+            os << "                + std::string(1, '\\0') + update.instance_id;\n";
+            os << "            if (update.reset) {\n";
+            os << "                seen->erase(source_key);\n";
+            os << "                callback(out);\n";
+            os << "                return;\n";
+            os << "            }\n";
+            os << "            if (update.snapshot_end) {\n";
+            os << "                callback(out);\n";
+            os << "                return;\n";
+            os << "            }\n";
+            os << "            std::map<uint64_t, uint64_t>& source_seen = (*seen)[source_key];\n";
+            os << "            std::map<uint64_t, uint64_t>::iterator it = source_seen.find(update.key);\n";
+            os << "            if (it != source_seen.end() && update.version <= it->second) return;\n";
+            os << "            if (update.removed) {\n";
+            os << "                source_seen[update.key] = update.version;\n";
+            os << "                callback(out);\n";
+            os << "                return;\n";
+            os << "            }\n";
+            os << "            omnibinder::Buffer buf(data.data(), data.size());\n";
+            os << "            if (!out.value.deserialize(buf)) return;\n";
+            os << "            source_seen[update.key] = update.version;\n";
+            os << "            callback(out);\n";
+            os << "        }, nullptr);\n";
+            os << "}\n\n";
 
-            os << "void " << svc.name << "Proxy::Subscribe" << topic << "WithSource(omnibinder::TopicCallbackMode mode, const std::function<void(const std::string& host_id, const std::string& instance_id, const " << topic << "&)>& callback) {\n";
-            os << "    runtime_.subscribeTopic(omnibinder::TopicSubscriptionSelector::service(service_name_), \"" << topic << "\", s_" << topic << "_topic_idl_hash, mode, [callback](const std::string& source_host_id, const std::string& source_instance_id, uint32_t, const omnibinder::Buffer& data) {\n";
-            os << "        " << topic << " msg;\n";
-            os << "        omnibinder::Buffer buf(data.data(), data.size());\n";
-            os << "        if (!msg.deserialize(buf)) return;\n";
-            os << "        callback(source_host_id, source_instance_id, msg);\n";
-            os << "    }, nullptr);\n}\n\n";
-
-            os << "void " << svc.name << "Proxy::Subscribe" << topic << "Instance(const std::string& instance_id, omnibinder::TopicCallbackMode mode, const std::function<void(const std::string&, const std::string&, const " << topic << "&)>& callback) {\n";
-            os << "    runtime_.subscribeTopic(omnibinder::TopicSubscriptionSelector::instance(service_name_, instance_id), \"" << topic << "\", s_" << topic << "_topic_idl_hash, mode, [callback](const std::string& source_host_id, const std::string& source_instance_id, uint32_t, const omnibinder::Buffer& data) {\n";
-            os << "        " << topic << " msg;\n";
-            os << "        omnibinder::Buffer buf(data.data(), data.size());\n";
-            os << "        if (!msg.deserialize(buf)) return;\n";
-            os << "        callback(source_host_id, source_instance_id, msg);\n";
-            os << "    }, nullptr);\n}\n\n";
+            os << "void " << svc.name << "Proxy::Unsubscribe" << topic << "() {\n";
+            os << "    runtime_.unsubscribeTopicKey(\n";
+            os << "        omnibinder::TopicSubscriptionSelector::service(service_name_), \"" << topic << "\");\n";
+            os << "}\n\n";
         }
     }
 

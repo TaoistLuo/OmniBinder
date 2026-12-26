@@ -40,7 +40,7 @@ namespace omnic {
 
 class CppCodeGen {
 public:
-    CppCodeGen() : context_(NULL) {}
+    CppCodeGen() : context_(NULL), ast_(NULL) {}
 
     bool generate(const AstFile& ast, const std::string& output_dir,
                   const std::string& filename, const ParseContext& context);
@@ -68,6 +68,9 @@ private:
     
     std::string pkg_;
     const ParseContext* context_;
+    const AstFile* ast_;
+
+    const TopicDef* findTopic(const std::string& name) const;
 };
 
 } // namespace omnic

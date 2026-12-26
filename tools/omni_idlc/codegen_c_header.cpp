@@ -7,6 +7,13 @@
 
 namespace omnic {
 
+static const TopicDef* findTopicDef(const AstFile& ast, const std::string& name) {
+    for (size_t i = 0; i < ast.topics.size(); ++i) {
+        if (ast.topics[i].name == name) return &ast.topics[i];
+    }
+    return NULL;
+}
+
 static void emitArrayTypeDeclaration(std::ostream& os, const TypeRef& type,
                                      const std::string& pkg) {
     std::string type_name = cArrayTypeName(type, pkg);
@@ -296,6 +303,20 @@ void CCodeGen::genTopic(const TopicDef& t, std::ostream& os) {
     os << "int " << tname << "_copy(" << tname << "* self, const " << tname << "* other);\n";
     os << "int " << tname << "_serialize(const " << tname << "* self, omni_buffer_t* buf);\n";
     os << "int " << tname << "_deserialize(" << tname << "* self, omni_buffer_t* buf);\n\n";
+
+    os << "typedef struct " << tname << "Update {\n";
+    if (t.key_type != TYPE_VOID) {
+        os << "    " << (t.key_type == TYPE_UINT64 ? "uint64_t" : "uint32_t")
+           << " " << t.key_name << ";\n";
+    }
+    os << "    const char* publisher_service; /* 来源服务名，仅回调期间有效 */\n"
+          "    const char* instance_id;       /* 来源实例 id，仅回调期间有效 */\n"
+          "    uint64_t version;\n"
+          "    uint8_t flags;\n"
+          "    " << tname << " value;\n"
+          "} " << tname << "Update;\n\n";
+    os << "typedef void (*" << tname << "_update_cb)(const "
+       << tname << "Update* update, void* user_data);\n\n";
 }
 
 void CCodeGen::genServiceStubHeader(const ServiceDef& svc, const AstFile& ast, std::ostream& os) {
@@ -379,12 +400,25 @@ void CCodeGen::genServiceStubHeader(const ServiceDef& svc, const AstFile& ast, s
     os << "}\n\n";
     os << "void " << prefix << "_stub_destroy(omni_service_t* svc);\n\n";
 
-    // 广播辅助函数
+    // Topic 发布/删除辅助函数
     for (size_t i = 0; i < svc.publishes.size(); ++i) {
         const std::string& topic = svc.publishes[i];
         std::string topic_type = pkg_ + "_" + topic;
-        std::string fn_name = prefix + "_broadcast_" + cToSnakeCase(topic);
-        os << "void " << fn_name << "(omni_runtime_t* runtime, const " << topic_type << "* msg);\n";
+        const TopicDef* t = findTopicDef(ast, topic);
+        const bool keyed = t && t->key_type != TYPE_VOID;
+        std::string snake = cToSnakeCase(topic);
+        os << "int " << prefix << "_publish_" << snake << "(omni_runtime_t* _omni_runtime";
+        if (keyed) {
+            os << ", " << (t->key_type == TYPE_UINT64 ? "uint64_t" : "uint32_t")
+               << " _omni_key";
+        }
+        os << ", const " << topic_type << "* _omni_value);\n";
+        os << "int " << prefix << "_remove_" << snake << "(omni_runtime_t* _omni_runtime";
+        if (keyed) {
+            os << ", " << (t->key_type == TYPE_UINT64 ? "uint64_t" : "uint32_t")
+               << " _omni_key";
+        }
+        os << ");\n";
     }
     if (!svc.publishes.empty()) os << "\n";
 }
@@ -405,6 +439,7 @@ void CCodeGen::genServiceProxyHeader(const ServiceDef& svc, const AstFile& /*ast
     os << "    void* death_user_data;\n";
     os << "    uint64_t watch_id;\n";
     os << "    void* _sub_ctxs[" << prefix << "_PROXY_MAX_SUBSCRIPTIONS];\n";
+    os << "    void (*_sub_destroy[" << prefix << "_PROXY_MAX_SUBSCRIPTIONS])(void*);\n";
     os << "    const char* _sub_topics[" << prefix << "_PROXY_MAX_SUBSCRIPTIONS];\n";
     os << "    int _sub_ctx_count;\n";
     os << "    int instance_bound;\n";
@@ -445,10 +480,11 @@ void CCodeGen::genServiceProxyHeader(const ServiceDef& svc, const AstFile& /*ast
     for (size_t i = 0; i < svc.publishes.size(); ++i) {
         const std::string& topic = svc.publishes[i];
         std::string topic_type = pkg_ + "_" + topic;
-        std::string fn_name = prefix + "_proxy_subscribe_" + cToSnakeCase(topic);
-        os << "int  " << fn_name << "(" << prefix << "_proxy* p,\n";
-        os << "    omni_topic_callback_mode_t mode,\n";
-        os << "    void (*callback)(const " << topic_type << "* msg, void* user_data), void* user_data);\n";
+        std::string snake = cToSnakeCase(topic);
+        os << "int  " << prefix << "_proxy_subscribe_" << snake << "(" << prefix
+           << "_proxy* p, " << topic_type << "_update_cb callback, void* user_data);\n";
+        os << "int  " << prefix << "_proxy_unsubscribe_" << snake << "(" << prefix
+           << "_proxy* p);\n";
     }
 
     // 数据面连接断开回调

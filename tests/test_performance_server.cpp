@@ -115,7 +115,10 @@ int main(int argc, char* argv[]) {
             if (sz > 0) msg.payload.assign(static_cast<size_t>(sz), static_cast<uint8_t>(0xCD));
             // 时间戳在 payload 构造之后、Broadcast 之前，确保只测量传输延迟
             msg.send_time_us = nowUs();
-            service.BroadcastPerfTopic(msg);
+            int ret = service.PublishPerfTopic(msg);
+            if (ret != 0) {
+                fprintf(stderr, "PublishPerfTopic failed: %d\n", ret);
+            }
             size_idx = (size_idx + 1) % n_sizes;
             next_us += topic_interval_us;
             if (next_us <= now - topic_interval_us * n_sizes) {

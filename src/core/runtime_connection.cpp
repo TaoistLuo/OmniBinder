@@ -690,7 +690,7 @@ void OmniRuntime::Impl::removeTopicSubscriptionBindingForSelector(
                 return true;
             }
             const ServiceInfo& endpoint = st.reconnect.topic_endpoint;
-            return !selector.matches(endpoint.name, endpoint.host_id, endpoint.instance_id);
+            return !selector.matches(endpoint.name, endpoint.instance_id);
         });
 }
 
@@ -716,7 +716,7 @@ void OmniRuntime::Impl::clearTopicSubscriptionBindings(
             bool still_needed = false;
             for (size_t r = 0; r < records.size(); ++r) {
                 if (records[r].topic_name == topic_name
-                    && records[r].selector.matches(ep.name, ep.host_id, ep.instance_id)) {
+                    && records[r].selector.matches(ep.name, ep.instance_id)) {
                     still_needed = true;
                     break;
                 }

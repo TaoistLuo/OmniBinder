@@ -153,23 +153,28 @@ public:
 ```cpp
 demo::SensorUpdate msg;
 msg.data.temperature = 25.5;
-service.BroadcastSensorUpdate(msg);   // 框架只读 msg
+service.PublishSensorUpdate(msg);     // 框架只读 msg
 // msg 离开作用域自动析构；不需要 delete
 ```
 
 ### 订阅
 
 ```cpp
-proxy.SubscribeSensorUpdate([](const demo::SensorUpdate& msg) {
-    // msg 和它的 std::string/vector 只在本次回调内有效。
-    // 不要保存 &msg；要留用：auto saved = msg;
+proxy.SubscribeSensorUpdate([](const demo::SensorUpdateUpdate& update) {
+    if (update.reset || update.snapshot_end || update.removed) return;
+    const demo::SensorUpdate& msg = update.value;
+    // update 及其 value 只在本次回调内有效；std::string/vector 也是。
+    // 不要保存 &update / &msg；要留用请拷贝值。
     std::printf("%f\n", msg.data.temperature);
 });
 ```
 
 规则：
 
-- 回调参数 `const T&` 是框架反序列化出的临时对象，回调返回后销毁。
+- 回调参数 `const TUpdate&` 是框架解码出的临时对象，回调返回后销毁；先判断
+  reset/snapshot_end/removed，再读取 `update.value`。
+- `update.publisher_service` / `update.instance_id` 是框架借用的只读字符串，同样只在本次
+  回调内有效；二者构成来源逻辑身份，`host_id` 不参与身份。
 - 要跨回调保存，必须**拷贝成值**。
 - 回调的 `std::function` 捕获对象生命周期由你负责；proxy 销毁时会退订。
 
@@ -480,8 +485,8 @@ demo_SensorUpdate msg;
 demo_SensorUpdate_init(&msg);
 msg.data.temperature = 25.5;
 
-/* 你拥有 msg；broadcast helper 内部创建/销毁传输 buffer */
-demo_SensorService_broadcast_sensor_update(rt, &msg);
+/* 你拥有 msg；publish helper 内部创建/销毁传输 buffer */
+demo_SensorService_publish_sensor_update(rt, &msg);
 
 demo_SensorUpdate_destroy(&msg);
 ```
@@ -489,15 +494,20 @@ demo_SensorUpdate_destroy(&msg);
 ### 订阅
 
 ```c
-void on_sensor_update(const demo_SensorUpdate* msg, void* user_data) {
-    /* msg 和它的字符串/数组只在本次回调内有效。
+void on_sensor_update(const demo_SensorUpdateUpdate* update, void* user_data) {
+    if (update->flags & (OMNI_TOPIC_FLAG_RESET | OMNI_TOPIC_FLAG_SNAPSHOT_END
+                         | OMNI_TOPIC_FLAG_REMOVED)) return;
+    const demo_SensorUpdate* msg = &update->value;
+    /* update 和它的字符串/数组只在本次回调内有效。
        不要 free、不要 destroy、不要保存；要留用请深拷贝。 */
     printf("%f\n", msg->data.temperature);
 }
 ```
 
-- 生成 Proxy 的 topic 回调 `const T* msg`：框架反序列化，回调后 `_destroy`；业务不要释放。
-- `omni_runtime_subscribe_topic` 的 `data` buffer 是借用的：不要 destroy、不要保存。
+- 生成 Proxy 的 topic 回调 `const TUpdate* update`：框架反序列化 value，回调后 `_destroy`；业务不要释放。
+- `update->publisher_service` / `update->instance_id` 是回调期间有效的借字符串；
+  要跨回调使用必须自行复制。
+- `omni_runtime_subscribe_topic_key` 的 `value` buffer 是借用的：不要 destroy、不要保存。
 - `user_data` 归你，活到 `unsubscribe`。
 
 ## 2.8 对象生命周期与销毁顺序

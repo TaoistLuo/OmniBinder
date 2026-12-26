@@ -527,24 +527,33 @@ static int cmdSub(omnibinder::OmniRuntime& runtime, const char* topic_name) {
     const uint32_t expected_hash = omnic::computeTopicHash(*topic, *owner, *g_parse_ctx);
     omnic::ParseContext* ctx = g_parse_ctx;
 
-    omnibinder::TopicCallback on_msg =
-        [ctx, topic, package, name](uint32_t topic_id, const omnibinder::Buffer& data) {
-            omnibinder::Buffer decode_buf(data.data(), data.size());
-            simple_json::Value payload;
-            type_codec::TypeCodec codec(*ctx);
-            const bool decoded = codec.decodeTopicFromBuffer(
-                decode_buf, *topic, package, payload);
-
+    omnibinder::TopicKeyedCallback on_msg =
+        [ctx, topic, package, name](const omnibinder::TopicKeyedUpdate& update,
+                                    const omnibinder::Buffer& value) {
             simple_json::Value output;
             output.setObject();
             output.set("topic", simple_json::Value(name));
-            output.set("topic_id", simple_json::Value(static_cast<uint64_t>(topic_id)));
-            if (decoded) {
-                output.set("data", payload);
-            } else {
-                output.set("error", simple_json::Value(std::string("decode_failed")));
-                output.set("raw_hex", simple_json::Value(
-                    bytesToHex(data.data(), data.size())));
+            output.set("topic_id", simple_json::Value(
+                static_cast<uint64_t>(update.topic_id)));
+            output.set("key", simple_json::Value(update.key));
+            output.set("version", simple_json::Value(update.version));
+            output.set("reset", simple_json::Value(update.reset));
+            output.set("snapshot", simple_json::Value(update.snapshot));
+            output.set("snapshot_end", simple_json::Value(update.snapshot_end));
+            output.set("removed", simple_json::Value(update.removed));
+            if (!update.reset && !update.snapshot_end && !update.removed) {
+                omnibinder::Buffer decode_buf(value.data(), value.size());
+                simple_json::Value payload;
+                type_codec::TypeCodec codec(*ctx);
+                const bool decoded = codec.decodeTopicFromBuffer(
+                    decode_buf, *topic, package, payload);
+                if (decoded) {
+                    output.set("data", payload);
+                } else {
+                    output.set("error", simple_json::Value(std::string("decode_failed")));
+                    output.set("raw_hex", simple_json::Value(
+                        bytesToHex(value.data(), value.size())));
+                }
             }
             printf("%s\n", output.toString(true, 0).c_str());
             fflush(stdout);
@@ -567,8 +576,7 @@ static int cmdSub(omnibinder::OmniRuntime& runtime, const char* topic_name) {
             fflush(stdout);
         };
 
-    int ret = runtime.subscribeTopic(name, expected_hash,
-        omnibinder::TopicCallbackMode::OnChange, on_msg, on_err);
+    int ret = runtime.subscribeTopicKey(name, expected_hash, on_msg, on_err);
     if (ret != 0) {
         fprintf(stderr, "Error: Failed to subscribe topic '%s': %s\n", topic_name,
                 omnibinder::errorCodeToString(static_cast<omnibinder::ErrorCode>(ret)));
@@ -583,7 +591,7 @@ static int cmdSub(omnibinder::OmniRuntime& runtime, const char* topic_name) {
     while (g_subscribe_running) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    runtime.unsubscribeTopic(name);
+    runtime.unsubscribeTopicKey(name);
     fprintf(stderr, "Topic subscription stopped.\n");
     return 0;
 }

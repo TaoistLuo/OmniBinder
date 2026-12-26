@@ -256,7 +256,7 @@ void OmniRuntime::Impl::handleTopicPublisherNotify(const Message& msg) {
 
     // 按订阅选择器过滤：服务级/实例级订阅只接受匹配的发布者实例，未匹配则忽略
     std::vector<TopicRuntime::MatchedSubscription> matched = topic_runtime_.matchSubscriptions(
-        topic, pub_info.name, pub_info.host_id, pub_info.instance_id);
+        topic, pub_info.name, pub_info.instance_id);
     if (matched.empty()) {
         OMNI_LOG_DEBUG(LOG_TAG,
                        "topic_publisher_notify_ignored topic=%s service=%s instance=%s",
@@ -553,7 +553,7 @@ int OmniRuntime::Impl::restoreSubscribeTopic(
         const uint8_t mode = selector.instance_level ? TOPIC_SUB_MODE_INSTANCE
                                                      : TOPIC_SUB_MODE_SERVICE;
         if (!writeTopicSubscriptionSelector(msg.payload, mode, selector.publisher_service,
-                                            selector.host_id, selector.instance_id)) {
+                                            std::string(), selector.instance_id)) {
             return static_cast<int>(ErrorCode::ERR_SERIALIZE);
         }
     }

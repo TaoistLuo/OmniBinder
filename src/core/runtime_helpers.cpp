@@ -72,6 +72,23 @@ bool decodeBroadcastPayload(const Message& msg, uint32_t& topic_id,
         || payload.writeRaw(buf.data() + buf.readPosition(), payload_len);
 }
 
+bool decodeTopicEnvelope(const Buffer& raw, TopicKeyedUpdate& update, Buffer& value) {
+    BufferView view(raw.data(), raw.size());
+    uint8_t flags = 0;
+    uint32_t length = 0;
+    if (!view.tryReadUint8(flags) || !view.tryReadUint64(update.epoch)
+        || !view.tryReadUint64(update.key) || !view.tryReadUint64(update.version)
+        || !view.tryReadUint32(length) || view.remaining() != length) {
+        return false;
+    }
+    update.removed = (flags & TOPIC_FLAG_REMOVED) != 0;
+    update.snapshot = (flags & TOPIC_FLAG_SNAPSHOT) != 0;
+    update.reset = (flags & TOPIC_FLAG_RESET) != 0;
+    update.snapshot_end = (flags & TOPIC_FLAG_SNAPSHOT_END) != 0;
+    value.clear();
+    return length == 0 || value.writeRaw(view.data() + view.readPosition(), length);
+}
+
 bool decodeBoolReplyPayload(const Message& msg, bool& value) {
     BufferView buf(msg.payload.data(), msg.payload.size());
     return buf.tryReadBool(value);

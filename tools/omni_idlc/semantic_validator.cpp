@@ -36,7 +36,13 @@ static bool isLanguageKeyword(const std::string& name) {
         "reinterpret_cast", "return", "short", "signed", "sizeof", "static",
         "static_cast", "struct", "switch", "template", "this", "throw", "true",
         "try", "typedef", "typeid", "typename", "union", "unsigned", "using",
-        "virtual", "void", "volatile", "wchar_t", "while"
+        "virtual", "void", "volatile", "wchar_t", "while",
+        "alignas", "alignof", "char16_t", "char32_t", "constexpr", "decltype",
+        "noexcept", "nullptr", "static_assert", "thread_local",
+        "and", "and_eq", "bitand", "bitor", "compl", "not", "not_eq",
+        "or", "or_eq", "xor", "xor_eq",
+        "restrict", "_Alignas", "_Alignof", "_Atomic", "_Bool", "_Complex",
+        "_Generic", "_Imaginary", "_Noreturn", "_Static_assert", "_Thread_local"
     };
     for (size_t i = 0; i < sizeof(kKeywords) / sizeof(kKeywords[0]); ++i) {
         if (name == kKeywords[i]) return true;
@@ -92,6 +98,65 @@ static bool isValidIdentifier(const std::string& name) {
         if (!(std::isalnum(c) || c == '_')) return false;
     }
     return true;
+}
+
+// C/C++ 保留标识符：双下划线或"下划线+大写字母"开头由编译器/标准库占用。
+static bool isImplementationReservedIdentifier(const std::string& name) {
+    if (name.size() >= 2 && name[0] == '_'
+        && (name[1] == '_' || std::isupper(static_cast<unsigned char>(name[1])))) {
+        return true;
+    }
+    return false;
+}
+
+// key 名会原样成为生成的 C/C++ Update 成员，宏会在预处理期展开而破坏生成代码。
+// 只拒绝生成头文件可见或常见的标准宏；不能因为名字全大写就拒绝合法的业务命名（如 ID）。
+static bool isReservedTopicKeyMacroName(const std::string& name, const AstFile& ast,
+                                        const std::map<std::string, AstFile>& packages) {
+    static const char* const kStandardAndProjectMacros[] = {
+        "NULL", "EOF", "offsetof", "errno", "stdin", "stdout", "stderr", "omni_impl",
+        "BUFSIZ", "FILENAME_MAX", "FOPEN_MAX", "L_tmpnam", "TMP_MAX",
+        "SEEK_SET", "SEEK_CUR", "SEEK_END", "EXIT_SUCCESS", "EXIT_FAILURE",
+        "RAND_MAX", "MB_CUR_MAX", "MB_LEN_MAX",
+        "CHAR_BIT", "SCHAR_MIN", "SCHAR_MAX", "UCHAR_MAX", "CHAR_MIN", "CHAR_MAX",
+        "SHRT_MIN", "SHRT_MAX", "USHRT_MAX", "INT_MIN", "INT_MAX", "UINT_MAX",
+        "LONG_MIN", "LONG_MAX", "ULONG_MAX", "LLONG_MIN", "LLONG_MAX", "ULLONG_MAX",
+        "INT8_MIN", "INT16_MIN", "INT32_MIN", "INT64_MIN",
+        "INT8_MAX", "INT16_MAX", "INT32_MAX", "INT64_MAX",
+        "UINT8_MAX", "UINT16_MAX", "UINT32_MAX", "UINT64_MAX",
+        "INT_LEAST8_MIN", "INT_LEAST16_MIN", "INT_LEAST32_MIN", "INT_LEAST64_MIN",
+        "INT_LEAST8_MAX", "INT_LEAST16_MAX", "INT_LEAST32_MAX", "INT_LEAST64_MAX",
+        "UINT_LEAST8_MAX", "UINT_LEAST16_MAX", "UINT_LEAST32_MAX", "UINT_LEAST64_MAX",
+        "INT_FAST8_MIN", "INT_FAST16_MIN", "INT_FAST32_MIN", "INT_FAST64_MIN",
+        "INT_FAST8_MAX", "INT_FAST16_MAX", "INT_FAST32_MAX", "INT_FAST64_MAX",
+        "UINT_FAST8_MAX", "UINT_FAST16_MAX", "UINT_FAST32_MAX", "UINT_FAST64_MAX",
+        "INTMAX_MIN", "INTMAX_MAX", "UINTMAX_MAX",
+        "INTPTR_MIN", "INTPTR_MAX", "UINTPTR_MAX",
+        "PTRDIFF_MIN", "PTRDIFF_MAX", "SIG_ATOMIC_MIN", "SIG_ATOMIC_MAX",
+        "SIZE_MAX", "WCHAR_MIN", "WCHAR_MAX", "WINT_MIN", "WINT_MAX"
+    };
+    for (size_t i = 0;
+         i < sizeof(kStandardAndProjectMacros) / sizeof(kStandardAndProjectMacros[0]); ++i) {
+        if (name == kStandardAndProjectMacros[i]) return true;
+    }
+    if (name.compare(0, 5, "OMNI_") == 0 || name.compare(0, 11, "OMNIBINDER_") == 0) {
+        return true;
+    }
+
+    // 生成 C 头文件中的 <pkg>_<Topic>_TOPIC_ID / _TOPIC_IDL_HASH 宏（含被导入包）。
+    for (std::map<std::string, AstFile>::const_iterator pit = packages.begin();
+         pit != packages.end(); ++pit) {
+        for (size_t i = 0; i < pit->second.topics.size(); ++i) {
+            const std::string base = pit->second.package_name + "_"
+                + pit->second.topics[i].name + "_TOPIC";
+            if (name == base + "_ID" || name == base + "_IDL_HASH") return true;
+        }
+    }
+    for (size_t i = 0; i < ast.topics.size(); ++i) {
+        const std::string base = ast.package_name + "_" + ast.topics[i].name + "_TOPIC";
+        if (name == base + "_ID" || name == base + "_IDL_HASH") return true;
+    }
+    return false;
 }
 
 static bool isReservedUnionMember(const std::string& name) {
@@ -708,6 +773,36 @@ bool validateFile(AstFile& ast, const std::map<std::string, AstFile>& packages,
         if (!validateFieldNames("struct", ast.structs[i].name, ast.structs[i].fields, error)) return false;
     }
     for (size_t i = 0; i < ast.topics.size(); ++i) {
+        if (ast.topics[i].key_type != TYPE_VOID) {
+            if (ast.topics[i].key_type != TYPE_UINT32 && ast.topics[i].key_type != TYPE_UINT64) {
+                error = "topic '" + ast.topics[i].name + "' keyed by only supports uint32 or uint64";
+                return false;
+            }
+            if (!isValidIdentifier(ast.topics[i].key_name)
+                || isLanguageKeyword(ast.topics[i].key_name)
+                || isImplementationReservedIdentifier(ast.topics[i].key_name)) {
+                error = "topic '" + ast.topics[i].name + "' key name '" + ast.topics[i].key_name + "' is not a valid non-keyword identifier";
+                return false;
+            }
+            const std::string& kn = ast.topics[i].key_name;
+            if (kn == "version" || kn == "reset" || kn == "snapshot"
+                || kn == "snapshot_end" || kn == "removed" || kn == "value"
+                || kn == "flags" || kn == "publisher_service" || kn == "instance_id") {
+                error = "topic '" + ast.topics[i].name + "' key name '" + kn
+                    + "' conflicts with generated Update members";
+                return false;
+            }
+            if (isReservedTopicKeyMacroName(kn, ast, packages)) {
+                error = "topic '" + ast.topics[i].name + "' key name '" + kn
+                    + "' conflicts with a preprocessor macro or reserved macro-style name";
+                return false;
+            }
+            if (kn == ast.topics[i].name + "Update") {
+                error = "topic '" + ast.topics[i].name + "' key name '" + kn
+                    + "' conflicts with generated Update type name";
+                return false;
+            }
+        }
         std::set<std::string> fields;
         for (size_t j = 0; j < ast.topics[i].fields.size(); ++j) {
             FieldDef& field = ast.topics[i].fields[j];

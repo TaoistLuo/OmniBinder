@@ -555,10 +555,29 @@ bool Parser::parseUnion(AstFile& ast) {
 bool Parser::parseTopic(AstFile& ast) {
     expect(TOK_TOPIC);
     Token name = expect(TOK_IDENTIFIER);
-    expect(TOK_LBRACE);
-    
     TopicDef t;
     t.name = name.value;
+
+    // 可选 keyed by uint32|uint64 <key_name>；无 key 时隐式 key 为 0。
+    if (!has_error_ && current_.type == TOK_IDENTIFIER && current_.value == "keyed") {
+        current_ = lexer_.nextToken();
+        if (current_.type != TOK_IDENTIFIER || current_.value != "by") {
+            errorAtCurrent("Expected 'by' after 'keyed'");
+            return false;
+        }
+        current_ = lexer_.nextToken();
+        if (current_.type == TOK_UINT32) t.key_type = TYPE_UINT32;
+        else if (current_.type == TOK_UINT64) t.key_type = TYPE_UINT64;
+        else {
+            errorAtCurrent("Expected 'uint32' or 'uint64' after 'keyed by'");
+            return false;
+        }
+        current_ = lexer_.nextToken();
+        Token key_name = expect(TOK_IDENTIFIER);
+        t.key_name = key_name.value;
+    }
+
+    expect(TOK_LBRACE);
     
     while (current_.type != TOK_RBRACE && current_.type != TOK_EOF && !has_error_) {
         FieldDef field;

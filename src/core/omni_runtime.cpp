@@ -147,32 +147,30 @@ int OmniRuntime::publishTopic(const std::string& topic, uint32_t idl_hash,
                               uint32_t period_ms) {
     return impl_->publishTopic(topic, idl_hash, period_ms);
 }
-int OmniRuntime::broadcast(uint32_t topic_id, const Buffer& data) {
-    return impl_->broadcast(topic_id, data);
+int OmniRuntime::publishTopicKey(const std::string& topic, uint32_t idl_hash,
+                                 uint64_t key, const Buffer& value) {
+    return impl_->publishTopicKey(topic, idl_hash, key, value);
 }
-int OmniRuntime::subscribeTopic(const std::string& topic, TopicCallbackMode mode,
-                                 const TopicCallback& on_msg,
-                                 const TopicErrorCallback& on_err) {
-    return impl_->subscribeTopic(topic, 0, mode, on_msg, on_err);
+int OmniRuntime::removeTopicKey(const std::string& topic, uint64_t key) {
+    return impl_->removeTopicKey(topic, key);
 }
-int OmniRuntime::subscribeTopic(const std::string& topic, uint32_t expected_idl_hash,
-                                 TopicCallbackMode mode, const TopicCallback& on_msg,
-                                 const TopicErrorCallback& on_err) {
-    return impl_->subscribeTopic(topic, expected_idl_hash, mode, on_msg, on_err);
+int OmniRuntime::subscribeTopicKey(const std::string& topic, uint32_t expected_idl_hash,
+                                   const TopicKeyedCallback& on_update,
+                                   const TopicErrorCallback& on_err) {
+    return impl_->subscribeTopicKey(topic, expected_idl_hash, on_update, on_err);
 }
-int OmniRuntime::unsubscribeTopic(const std::string& topic) {
-    return impl_->unsubscribeTopic(topic);
+int OmniRuntime::unsubscribeTopicKey(const std::string& topic) {
+    return impl_->unsubscribeTopicKey(topic);
 }
-int OmniRuntime::subscribeTopic(const TopicSubscriptionSelector& selector,
-                                const std::string& topic, uint32_t expected_idl_hash,
-                                TopicCallbackMode mode,
-                                const TopicSourceCallback& on_msg,
-                                const TopicErrorCallback& on_err) {
-    return impl_->subscribeTopic(selector, topic, expected_idl_hash, mode, on_msg, on_err);
+int OmniRuntime::subscribeTopicKey(const TopicSubscriptionSelector& selector,
+                                   const std::string& topic, uint32_t expected_idl_hash,
+                                   const TopicKeyedCallback& on_update,
+                                   const TopicErrorCallback& on_err) {
+    return impl_->subscribeTopicKey(selector, topic, expected_idl_hash, on_update, on_err);
 }
-int OmniRuntime::unsubscribeTopic(const TopicSubscriptionSelector& selector,
-                                  const std::string& topic) {
-    return impl_->unsubscribeTopic(selector, topic);
+int OmniRuntime::unsubscribeTopicKey(const TopicSubscriptionSelector& selector,
+                                     const std::string& topic) {
+    return impl_->unsubscribeTopicKey(selector, topic);
 }
 
 void OmniRuntime::setRegisterHost(const std::string& host) { impl_->setRegisterHost(host); }

@@ -60,7 +60,7 @@ OmniBinder covers both **service management** and **service-to-service data path
 
 - **Service registration and discovery** — centralized ServiceManager for service lifecycle tracking
 - **Remote method invocation (RPC)** — synchronous request/response and one-way calls
-- **Publish/subscribe broadcast** — latest-only periodic state snapshots: declare `publishes Topic period <ms>;` in IDL (0 = one-shot); application broadcast updates the cache, increments `seq`, sends immediately and resets the period timer; periodic resend keeps `seq` unchanged. Subscriptions support `EveryFrame` / `OnChange` and drop old/duplicate frames per publisher `epoch/seq`
+- **Unified keyed topic** — every topic is a `map<key,{version,value}>`; unkeyed topics use fixed key 0, IDL supports optional `keyed by uint32|uint64`. Subscribers receive reset + full snapshot + snapshot_end; Publish/Remove send single-key events; `publishes Topic period <ms>` refreshes the complete current table on a fixed cadence (keeping each key's version) and publish/remove never resets the period timer. Source identity is `(publisher_service, instance_id)`; `host_id` is endpoint metadata only
 - **Service state watch** — automatic notification when a service exits unexpectedly
 - **Automatic proxy connection** — proxies connect on first use; `disconnect()` remains available for explicit teardown
 - **Auto-reconnect** — automatic reconnection on service recovery with configurable exponential backoff
@@ -411,7 +411,7 @@ public:
         ready.result.request_id = request.request_id;
         ready.result.client_tag = request.client_tag;
         ...
-        BroadcastAsyncResultReady(ready);
+        PublishAsyncResultReady(ready);
 
         common::StatusResponse ack;
         ack.code = 0;
@@ -428,14 +428,11 @@ int main() {
     MySensorService service;
     service.setShmConfig(omnibinder::ShmConfig(64 * 1024, 64 * 1024));
     runtime.registerService(&service);
-    runtime.publishTopic("SensorUpdate", 0, 100);      // 100ms periodic refresh
-    runtime.publishTopic("AsyncResultReady", 0, 0);    // one-shot broadcast
-
     std::thread owner([&runtime]() { runtime.start(); });
     while (running) {
         demo::SensorUpdate msg;
         ...
-        service.BroadcastSensorUpdate(msg);
+        service.PublishSensorUpdate(msg);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     runtime.stop();
@@ -474,11 +471,15 @@ int main() {
 
     int32_t sensor_count = unwrap(proxy.GetSensorCount());
 
-    proxy.SubscribeSensorUpdate([](const demo::SensorUpdate& msg) {
-        // regular topic broadcast
+    proxy.SubscribeSensorUpdate([](const demo::SensorUpdateUpdate& update) {
+        if (update.reset || update.snapshot_end || update.removed) return;
+        const demo::SensorUpdate& msg = update.value;
+        // keyed latest-only update for this topic
     });
 
-    proxy.SubscribeAsyncResultReady([](const demo::AsyncResultReady& msg) {
+    proxy.SubscribeAsyncResultReady([](const demo::AsyncResultReadyUpdate& update) {
+        if (update.reset || update.snapshot_end || update.removed) return;
+        const demo::AsyncResultReady& msg = update.value;
         // async result pushed back through topic
     });
 

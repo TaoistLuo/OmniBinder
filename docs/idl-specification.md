@@ -338,7 +338,8 @@ int demo_SensorData_deserialize(demo_SensorData* self,
 
 ## 6. 话题定义（topic）
 
-话题用于广播/订阅模式，定义广播消息的数据结构。
+所有 topic 都是 keyed latest-only 状态表：`map<key, {version, value}>`。没有独立的 `state`
+声明或 API；没写 `keyed by` 的 topic 固定使用隐式 key 0。
 
 ### 6.1 语法
 
@@ -347,29 +348,56 @@ topic <名称> {
     <类型> <字段名>;
     ...
 }
+
+topic <名称> keyed by <uint32|uint64> <key_name> {
+    <类型> <字段名>;
+    ...
+}
 ```
+
+`keyed by` 是 topic 名后的可选后缀；key 类型 v1 仅支持 `uint32` / `uint64`，key 名必须是
+合法且非关键字的标识符，也不能与生成的 Update 成员（`version`/`reset`/`snapshot`/
+`snapshot_end`/`removed`/`value`/`flags`/`publisher_service`/`instance_id`）或生成的
+`<TopicName>Update` 类型名重名。
+key 不属于值类型布局，不写入 topic payload 的 value。生成代码内部标识符已做隔离，
+key 名可取 `runtime`、`buf`、`s_<Topic>_topic_idl_hash` 等普通标识符（生成的 hash 引用
+使用完全限定名，不会被 key 参数遮蔽）。为避免预处理期宏展开破坏生成代码，key 名不得
+与公共/标准宏冲突：不得是 `OMNI_*`/`OMNIBINDER_*`、`NULL`/`offsetof`/`omni_impl` 或
+生成头可见的标准宏（如 `INT32_MAX`、`SIZE_MAX`），也不得与生成 C 宏
+`<pkg>_<Topic>_TOPIC_ID`、`<pkg>_<Topic>_TOPIC_IDL_HASH` 重名；普通全大写业务名（如 `ID`）合法。
+双下划线或“下划线+大写字母”开头的实现保留标识符同样非法。
 
 ### 6.2 示例
 
 ```
-topic SensorUpdate {
-    SensorData data;
-    int64      publish_time;
+topic SensorSnapshot {
+    int32 temperature_c;
 }
 
-topic SystemAlert {
-    int32  alert_level;
-    string message;
-    string source;
+topic GunStatus keyed by uint32 gun_id {
+    int32 power_w;
+}
+
+service Charger {
+    publishes GunStatus period 100;
+    publishes SensorSnapshot period 1000;
 }
 ```
 
 ### 6.3 说明
 
+- 无 key topic 只有一个槽位，固定 key=0；显式 key 0 也是普通合法 key
+- `GunStatus` 仍可作为普通值类型被字段、RPC 参数等引用，布局不含 `gun_id`
 - topic 在序列化层面与 struct 完全相同
-- topic 的特殊之处在于它会在 service 中通过 `publishes` 声明
-- 每个 topic 会生成唯一的 topic_id（`fnv1a_32(topic_name)`）；C++ 端同时生成 `TOPIC_ID` / `TOPIC_IDL_HASH` 静态常量，C 端生成 `<pkg>_<Topic>_TOPIC_ID` / `<pkg>_<Topic>_TOPIC_IDL_HASH` 宏
-- C 端生成的 `<pkg>_<Topic>_init()` 通过 `memset` 将全部字段零初始化
+- 每个 topic 生成唯一 topic_id（`fnv1a_32(topic_name)`）；C++ 生成 `TOPIC_ID` /
+  `TOPIC_IDL_HASH`，C 生成 `<pkg>_<Topic>_TOPIC_ID` / `<pkg>_<Topic>_TOPIC_IDL_HASH`
+- topic hash 包含 `unkeyed` 或 `keyed + key 类型`，不包含 key 参数名；unkeyed、uint32-keyed、
+  uint64-keyed 的 hash 必须互不相同
+- C 生成 `<pkg>_<Topic>_init()` 通过 `memset` 零初始化全部值字段
+- 每个 topic 生成 `<Topic>Update` / `<Topic>Callback`（C++）或 `<pkg>_<Topic>Update` /
+  `<pkg>_<Topic>_update_cb`（C）；Update 暴露 key、来源身份 `publisher_service`/`instance_id`、
+  version、reset、snapshot、snapshot_end、removed 和 value（C++ 用 bool，C 用
+  `OMNI_TOPIC_FLAG_*` flags；来源字符串为回调期间有效的只读指针）
 
 ## 7. 服务定义（service）
 
@@ -408,187 +436,99 @@ service SensorService {
 }
 ```
 
-### 7.3 周期发布说明
+### 7.3 周期发布与快照语义
 
-- `publishes <话题名> period <N>;` 中 `N` 为非负十进制整数（单位 ms，最大 `4294967295`）。
-- `N == 0` 或省略 `period`：只发一次——应用每次调用广播立即发送一帧并递增样本 `seq`，不做周期重发。
-- `N > 0`：应用调用广播时更新最新快照缓存、递增 `seq` 并立即发送，同时把周期定时器重置为从本次调用起算 `N` 毫秒；应用静默一个周期后由 owner event-loop 定时器重发同一份缓存快照，`seq` 不变，之后每 `N` 毫秒继续刷新。
-- 周期属于发布策略，不参与 IDL 兼容性哈希；修改周期不需要重建协议布局。
-- 广播为 latest-only 语义：payload 应是完整的最新状态快照，而不是增量补丁或逐条事件。
+- `publishes <话题名> period <N>;` 的 N 是非负十进制整数（ms，最大 4294967295），对无 key 和
+  keyed topic 都有效；周期不参与 IDL 兼容性哈希。
+- `N == 0` 或省略：不周期刷新；应用每次 Publish/Remove 立即发送对应 key 的 delta/removed。
+- `N > 0`：publisher 用固定周期 timer 发送完整当前 key 表的权威快照，每个 key 保持原 version；
+  timer 不因 Publish/Remove 更新而重置。空表也发送 `reset + snapshot_end`。
+- 新订阅/重绑定/重连：发送 `reset` -> 每个当前 key 的 `snapshot`（各 key 原 version） ->
+  `snapshot_end`。之后收到单 key delta 或 removed。
+- 每次 Publish 更新该 key 并让 version 递增；Remove 对存在的 key 递增 version 并发 removed，
+  删除不存在 key 为成功 no-op。无 key topic 由生成代码固定传 key 0。
+- 订阅方应忽略旧 version；周期 snapshot 的版本可能等于已有版本，它用于丢帧修复，不是新的
+  业务变化。生成 Proxy 暴露 snapshot 标志并按 per-key version 过滤旧重复更新。
+- topic 是 latest-only；不保证每个 transient 变化都送达，也没有逐条 ack/重试/历史。需要可靠
+  离散事件的服务采用后续独立的 event QoS1 机制。
 
 ### 7.4 方法规则
 
 - 每个方法最多一个参数（如需多个参数，定义一个 struct 包装）
 - 返回类型可以是 `void`（单向调用，不等待响应）
-- 返回类型可以是基础类型或自定义 struct
-- 参数类型可以是基础类型或自定义 struct
+- 参数/返回类型可以是基础类型、enum、union 或 struct/topic
 
 ### 7.5 生成的 C++ 代码 — Stub（服务端骨架）
 
 ```cpp
-namespace demo {
-
 class SensorServiceStub : public omnibinder::Service {
 public:
-    SensorServiceStub();
-    virtual ~SensorServiceStub();
-
-    // ---- 用户需要实现的纯虚函数 ----
     virtual StatusResponse SetThreshold(const ControlCommand& cmd) = 0;
-    virtual SensorData GetLatestData() = 0;
-    virtual void ResetSensor(int32_t sensor_id) = 0;
 
-    // ---- 广播方法（框架提供） ----
-    void BroadcastSensorUpdate(const SensorUpdate& msg);
-    void BroadcastSystemAlert(const SystemAlert& msg);
-
-    // ---- 接口信息（框架使用） ----
-    const omnibinder::InterfaceInfo& interfaceInfo() const override;
+    // 无 key：固定 key=0；有 key topic 多一个 key 参数（类型和名字来自 IDL）
+    int PublishSensorSnapshot(const SensorSnapshot& value);
+    int RemoveSensorSnapshot();
+    int PublishGunStatus(std::uint32_t gun_id, const GunStatus& value);
+    int RemoveGunStatus(std::uint32_t gun_id);
 
 protected:
-    // 框架内部调用，分发请求到对应方法
-    // 返回 0 表示成功，非 0 表示错误码
-    int onInvoke(uint32_t method_id,
-                 const omnibinder::Buffer& request,
+    int onInvoke(uint32_t method_id, const omnibinder::Buffer& request,
                  omnibinder::Buffer& response) override;
 };
-
-} // namespace demo
 ```
 
-> Stub 会在 `onStart()` 中把 `publishes` 声明登记为 pending topic；
-> runtime 在 `start()` 连接 SM 成功后统一发布。业务只需 `registerService()`，
-> 不需要也不应再调用 `Publish<主题>()`。`Broadcast<主题>(msg)` 仍用于发送具体消息。
+`onStart()` 自动把 `publishes X period N` 登记为 `declarePublishedTopic("X", hash, N)`，
+业务只需 `registerService()`。`PublishX` 序列化后调用统一 `publishTopicKey` 并把错误码作为
+`int` 返回；`RemoveX` 调用 `removeTopicKey`。不再生成旧 `BroadcastX`。
 
 ### 7.6 生成的 C++ 代码 — Proxy（客户端代理）
 
 ```cpp
-namespace demo {
-
 class SensorServiceProxy : public omnibinder::ServiceProxyBase {
 public:
-    explicit SensorServiceProxy(omnibinder::OmniRuntime& runtime)
-        : ServiceProxyBase(runtime, "SensorService") {}
-    ~SensorServiceProxy() {}
-
-    // ---- 远程调用方法 ----
-    int SetThreshold(const ControlCommand& cmd, StatusResponse& out);
-    int GetLatestData(SensorData& out);
-    void ResetSensor(int32_t sensor_id);
-
-    // ---- 订阅广播话题 ----
-    // 服务级：订阅 "SensorService" 发布的该话题全部实例，回调不带来源
-    void SubscribeSensorUpdate(
-        const std::function<void(const SensorUpdate&)>& callback);
-    // 服务级：同上，但回调携带发布者实例身份（host_id + instance_id）
-    void SubscribeSensorUpdateWithSource(
-        const std::function<void(const std::string& host_id,
-                                 const std::string& instance_id,
-                                 const SensorUpdate&)>& callback);
-    // 实例级：仅订阅指定逻辑实例，回调携带来源实例身份
-    void SubscribeSensorUpdateInstance(
-        const std::string& instance_id,
-        const std::function<void(const std::string&, const std::string&,
-                                 const SensorUpdate&)>& callback);
-    void SubscribeSystemAlert(
-        const std::function<void(const SystemAlert&)>& callback);
-
-    // setInstance(instance_id)/connect(instance_id)/disconnect()/
-    // isConnected()/OnServiceDied() 等由 ServiceProxyBase 提供
-    // host_id 不参与业务身份；兼容重载仍可传 host_id
+    void SubscribeGunStatus(const GunStatusCallback& callback);
+    void UnsubscribeGunStatus();
+    void SubscribeSensorSnapshot(const SensorSnapshotCallback& callback);
+    void UnsubscribeSensorSnapshot();
 };
 ```
 
-补充说明（话题来源实例身份，决策 D5）：
-
-- `SubscribeX(cb)` 为服务级订阅（该服务发布的全部实例），回调不带来源
-- `SubscribeXWithSource(cb)` / `SubscribeXInstance(instance_id, cb)`
-  复用同一运行时回调类型 `TopicSourceCallback`，以独立参数回传 `host_id` + `instance_id`，
-  **不改变广播消息 payload**；订阅方据此区分数据来自哪个实例。host_id 只是来源元数据，
-  不参与逻辑选择
-- 服务级订阅在数据面为每个发布者实例建立独立直连；实例级只接受所选实例
-- 不同服务发布的同名话题互不下发（话题身份 = 发布者服务名 + 主题名）
-
-补充说明：
-
-- IDL 方法返回 `void` 仍表示业务语义上的 one-way / no-return
-- 生成的 C++ Proxy 对 `void` 方法也生成 `void` 返回值，并调用 `runtime_.invokeOneWay(...)`；它不创建或等待响应，提交/序列化错误也无法通过该方法返回给调用者
-- 但生成的 Stub `onInvoke()` 本身返回 `int`，用于向 runtime 显式返回 `ERR_DESERIALIZE`、`ERR_SERIALIZE` 等错误码
-- 生成的序列化代码会检查每一步 `Buffer::writeXxx()` 的返回值，而不是假设写入永远成功
-- `omni-cli call` 是诊断工具，当前仍走同步 `invoke(...)` 路径；它显示的空响应不等同于生成 C++ Proxy 的 one-way 调用契约
+- `XCallback` 接收 `const XUpdate&`，其中包含 key（仅 keyed topic）、来源
+  `publisher_service`/`instance_id`、version、reset/snapshot/snapshot_end/removed 和 value。
+- 生成 Proxy 用 `TopicSubscriptionSelector::service(service_name_)` 订阅 low-level
+  `subscribeTopicKey`，解码 envelope、转换 key 类型，并按
+  `(publisher_service, instance_id)` 来源隔离维护每 key 的 version 去重；
+  `reset` 只清空该来源的去重基线，周期 snapshot 以 `snapshot=true` 重新提供当前表。
+- 同一包/服务不再生成 `SubscribeX(mode, cb)`、`SubscribeXWithSource` 或
+  `SubscribeXInstance`。需要实例级筛选时可直接调用运行时 `subscribeTopicKey(selector, ...)`，
+  低层 `TopicKeyedUpdate` 携带来源 `publisher_service`/`instance_id`；`host_id` 仅端点元数据。
 
 ### 7.7 生成的 C 代码
 
-`omni_impl` 是 `omnibinder_c.h` 提供的标记宏，展开为 `void`。生成头文件用
-`omni_impl` 声明 `<pkg>_<Service>_impl_*()`，业务在 `.c` 中实现这些函数体；
-`stub_create()` 会自动把它们绑定为内部回调表，**不需要业务手动 memset/赋值回调**。
-缺少任一实现时链接器会报 `undefined reference to ..._impl_...`。
-
+值为 `<pkg>_<Topic>` 及 init/destroy/copy/serialize/deserialize；话题附加：
 
 ```c
-/* ---- Stub 实现函数声明（业务只定义函数体，返回值通过 out 指针回传） ---- */
-omni_impl demo_SensorService_impl_set_threshold(
-    const struct demo_ControlCommand* cmd,
-    common_StatusResponse* result, void* user_data);
-omni_impl demo_SensorService_impl_get_latest_data(
-    struct demo_SensorData* result, void* user_data);
-omni_impl demo_SensorService_impl_reset_sensor(
-    int32_t sensor_id, void* user_data);
+typedef struct demo_GunStatusUpdate {
+    uint32_t gun_id;
+    const char* publisher_service; /* 来源服务名，仅回调期间有效 */
+    const char* instance_id;       /* 来源实例 id，仅回调期间有效 */
+    uint64_t version;
+    uint8_t flags;  /* OMNI_TOPIC_FLAG_REMOVED/SNAPSHOT/SNAPSHOT_END/RESET */
+    demo_GunStatus value;
+} demo_GunStatusUpdate;
+typedef void (*demo_GunStatus_update_cb)(const demo_GunStatusUpdate*, void*);
 
-/* 默认创建入口：自动绑定全部 *_impl_*；缺少任一实现会在链接期报错 */
-omni_service_t* demo_SensorService_stub_create(void* user_data);
-void demo_SensorService_stub_destroy(omni_service_t* svc);
-
-/* 广播 */
-void demo_SensorService_broadcast_sensor_update(
-    omni_runtime_t* runtime, const demo_SensorUpdate* msg);
-
-/* ---- Proxy 结构与函数 ---- */
-typedef struct demo_SensorService_proxy {
-    omni_runtime_t* runtime;
-    int connected;
-    int auto_reconnect_enabled;
-    uint32_t reconnect_interval_ms;
-    void (*death_callback)(void* user_data);
-    void* death_user_data;
-    void* _sub_ctxs[8];
-    const char* _sub_topics[8];
-    int _sub_ctx_count;
-    int instance_bound;
-    char instance_host_id[257];   /* MAX_SERVICE_NAME_LENGTH + 1 */
-    char instance_id[257];
-} demo_SensorService_proxy;
-
-void demo_SensorService_proxy_init(
-    demo_SensorService_proxy* p, omni_runtime_t* runtime);
-
-int  demo_SensorService_proxy_set_instance(
-    demo_SensorService_proxy* p, const char* host_id, const char* instance_id); /* 兼容 */
-int  demo_SensorService_proxy_set_instance_id(
-    demo_SensorService_proxy* p, const char* instance_id);
-void demo_SensorService_proxy_disconnect(demo_SensorService_proxy* p);
-
-/* 远程调用：方法名 snake_case；IDL void 方法在 C Proxy 中也返回 void */
-int demo_SensorService_proxy_set_threshold(
-    demo_SensorService_proxy* p,
-    const struct demo_ControlCommand* cmd,
-    common_StatusResponse* result);
-
-int demo_SensorService_proxy_get_latest_data(
-    demo_SensorService_proxy* p,
-    struct demo_SensorData* result);
-
-int demo_SensorService_proxy_subscribe_sensor_update(
-    demo_SensorService_proxy* p,
-    void (*callback)(const demo_SensorUpdate* msg, void* user_data),
-    void* user_data);
+int demo_Charger_publish_gun_status(
+    omni_runtime_t* _omni_runtime, uint32_t _omni_key, const demo_GunStatus* _omni_value);
+int demo_Charger_remove_gun_status(omni_runtime_t* _omni_runtime, uint32_t _omni_key);
+int demo_Charger_proxy_subscribe_gun_status(
+    demo_Charger_proxy* p, demo_GunStatus_update_cb callback, void* user_data);
+int demo_Charger_proxy_unsubscribe_gun_status(demo_Charger_proxy* p);
 ```
 
-补充：C Proxy 最多同时订阅 8 个话题（`_sub_ctxs[8]`），超出返回 -1；`string` 返回值通过 `char** result`（NUL 结尾）回传；`bytes` 返回值通过 `uint8_t** result, uint32_t* result_len` 回传。
-
-> C stub 的 `stub_create()` 会自动调用 `omni_service_add_topic()` 登记 `publishes`；
-> 实际发布由 runtime 在 `start()` 连接 SM 后执行，业务不需要调用
-> `omni_runtime_publish_topic()`。`xxx_broadcast_*()` 仍用于发送具体消息。
+无 key topic 的 publish/remove 函数和 Update 不带 key 参数/字段。C 生成代码与 C++ 共用
+统一 envelope 和运行时；Proxy 的 callback context 保存每 key version 去重表，reset 时清空。
+旧的 `*_broadcast_*`、`omni_topic_callback_mode_t` 参数和原始值回调不再生成。
 
 ## 8. 严格语义校验
 
@@ -658,7 +598,7 @@ uint32_t fnv1a_32(const char* str) {
 - C++：话题常量 `<Topic>::TOPIC_IDL_HASH`；方法哈希由 `MethodInfo.idl_hash` 携带
 - C：`<pkg>_<Topic>_TOPIC_IDL_HASH`、`<pkg>_<Service>_METHOD_<SNAKE_UPPER>_IDL_HASH` 宏；`<pkg>_<Service>_stub_create()` 会自动绑定业务实现的 `<pkg>_<Service>_impl_*()`，并通过 `omni_service_add_method_ex()` 把方法哈希一并注册到运行时
 
-> 因此重命名字段不会触发 `ERR_IDL_MISMATCH`；改变字段类型、字段数量/顺序或任意层级嵌套类型的布局会触发。`publishes` 的 `period` 只影响发布调度，不参与哈希。
+> 因此重命名字段不会触发 `ERR_IDL_MISMATCH`；改变字段类型、字段数量/顺序或任意层级嵌套类型的布局会触发。`publishes` 的 `period` 只影响发布调度，不参与哈希；topic hash 包含 unkeyed 或 keyed+key 类型，不含 key 参数名。
 
 ## 10. 完整 IDL 示例
 

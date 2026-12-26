@@ -173,7 +173,8 @@ uint32_t computeMethodHash(const MethodDef& m, const AstFile& ast,
  * @param[in] ast 话题所属的 AST
  * @param[in] context 全量解析上下文（展开导入包类型）
  * @return 话题哈希
- * @note 由 topic_name + 按声明顺序的全部字段类型组成
+ * @note 由 topic_name + unkeyed 或 keyed+key 类型标记 + 按声明顺序的全部字段类型组成；
+ *       key 参数名不参与哈希
  */
 uint32_t computeTopicHash(const TopicDef& t, const AstFile& ast,
                           const ParseContext& context);
@@ -483,6 +484,12 @@ inline uint32_t computeTopicHash(const TopicDef& t, const AstFile& ast,
                                  const ParseContext& context) {
     std::set<std::string> visited;
     uint32_t hash = fnv1a_hash(t.name);
+    if (t.key_type == TYPE_VOID) {
+        hash = fnv1a_combine(hash, fnv1a_hash("unkeyed"));
+    } else {
+        hash = fnv1a_combine(hash, fnv1a_hash("keyed"));
+        hash = fnv1a_combine(hash, fnv1a_hash(primitiveHashName(t.key_type)));
+    }
     for (size_t i = 0; i < t.fields.size(); ++i) {
         hash = fnv1a_combine(hash,
             hashTypeRef(t.fields[i].type, ast, context, visited));

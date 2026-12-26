@@ -499,7 +499,6 @@ TEST_F(FullIntegrationTest, SequentialMultiClientInvoke) {
 
 TEST_F(FullIntegrationTest, PublishAndSubscribeTopic) {
     static const char* TOPIC_NAME = "calc_result";
-    uint32_t topic_id = fnv1a_32(TOPIC_NAME);
 
     // 服务端发布 topic
     int ret = srv_.runtime.publishTopic(TOPIC_NAME, 0, 0);
@@ -515,36 +514,37 @@ TEST_F(FullIntegrationTest, PublishAndSubscribeTopic) {
     std::atomic<bool> received(false);
     std::atomic<int32_t> received_value(0);
 
-    ret = sub.subscribeTopic(TOPIC_NAME, TopicCallbackMode::EveryFrame,
-        [&received, &received_value](uint32_t tid, const Buffer& data) {
-            (void)tid;
+    ret = sub.subscribeTopicKey(TOPIC_NAME, 0,
+        [&received, &received_value](const TopicKeyedUpdate& update, const Buffer& data) {
+            if (update.reset || update.snapshot_end || update.removed) return;
+            if (update.key != 0) return;
             Buffer buf(data.data(), data.size());
             received_value = mustRead<int32_t>(buf, &Buffer::tryReadInt32);
             received = true;
         }, nullptr);
-    ASSERT_EQ(ret, 0) << "subscribeTopic failed";
+    ASSERT_EQ(ret, 0) << "subscribeTopicKey failed";
 
     // 反复广播直至订阅者收到（owner 线程自行处理发布者通知与数据面连接）
     Buffer bdata;
     bdata.writeInt32(42);
     for (int i = 0; i < 100 && !received.load(); i++) {
-        ASSERT_EQ(srv_.runtime.broadcast(topic_id, bdata), 0) << "broadcast failed";
+        ASSERT_EQ(srv_.runtime.publishTopicKey(TOPIC_NAME, 0, 0, bdata), 0) << "publish failed";
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 
     ASSERT_TRUE(received.load()) << "topic callback not received";
     EXPECT_EQ(received_value.load(), 42);
 
-    ret = sub.unsubscribeTopic(TOPIC_NAME);
-    ASSERT_EQ(ret, 0) << "unsubscribeTopic failed";
+    ret = sub.unsubscribeTopicKey(TOPIC_NAME);
+    ASSERT_EQ(ret, 0) << "unsubscribeTopicKey failed";
 
     received = false;
     received_value = 0;
     Buffer second_broadcast;
     second_broadcast.writeInt32(84);
     for (int i = 0; i < 30 && !received.load(); i++) {
-        ASSERT_EQ(srv_.runtime.broadcast(topic_id, second_broadcast), 0)
-            << "second broadcast failed";
+        ASSERT_EQ(srv_.runtime.publishTopicKey(TOPIC_NAME, 0, 0, second_broadcast), 0)
+            << "second publish failed";
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 
@@ -556,37 +556,45 @@ TEST_F(FullIntegrationTest, PublishAndSubscribeTopic) {
 // 广播策略：latest-only 周期刷新、seq/epoch 过滤与订阅回调模式
 // ============================================================
 
-TEST_F(FullIntegrationTest, PeriodicBroadcastRetransmitsSameSampleAndHonorsModes) {
-    static const char* TOPIC_NAME = "periodic/mode";
-    const uint32_t topic_id = fnv1a_32(TOPIC_NAME);
+TEST_F(FullIntegrationTest, PeriodicSnapshotKeepsVersionAndRepeats) {
+    static const char* TOPIC_NAME = "periodic/keyed";
     ASSERT_EQ(srv_.runtime.publishTopic(TOPIC_NAME, 0, 100), 0);
 
-    OmniRuntime every;
-    OmniRuntime changed;
-    ASSERT_EQ(every.init("127.0.0.1", SM_PORT), 0);
-    ASSERT_EQ(changed.init("127.0.0.1", SM_PORT), 0);
-    test::RuntimeThread every_owner(every);
-    test::RuntimeThread change_owner(changed);
-    ASSERT_TRUE(waitReady(every));
-    ASSERT_TRUE(waitReady(changed));
+    OmniRuntime sub;
+    ASSERT_EQ(sub.init("127.0.0.1", SM_PORT), 0);
+    test::RuntimeThread owner(sub);
+    ASSERT_TRUE(waitReady(sub));
 
-    std::atomic<int> every_count(0);
-    std::atomic<int> change_count(0);
-    std::atomic<int> last_value(0);
+    std::atomic<int> reset_count(0);
+    std::atomic<int> end_count(0);
+    std::atomic<int> snapshot_count(0);
+    std::atomic<int> update_count(0);
+    std::atomic<uint64_t> first_version(0);
+    std::atomic<uint64_t> snapshot_version(0);
+    std::atomic<uint64_t> update_version(0);
 
-    ASSERT_EQ(every.subscribeTopic(TOPIC_NAME, TopicCallbackMode::EveryFrame,
-        [&every_count, &last_value](uint32_t, const Buffer& data) {
+    ASSERT_EQ(sub.subscribeTopicKey(TOPIC_NAME, 0,
+        [&](const TopicKeyedUpdate& update, const Buffer& data) {
+            if (update.reset) {
+                reset_count.fetch_add(1);
+                return;
+            }
+            if (update.snapshot_end) {
+                end_count.fetch_add(1);
+                return;
+            }
+            if (update.removed) return;
             BufferView view(data.data(), data.size());
-            int32_t v = 0;
-            if (view.tryReadInt32(v)) last_value.store(v);
-            every_count.fetch_add(1);
-        }, nullptr), 0);
-    ASSERT_EQ(changed.subscribeTopic(TOPIC_NAME, TopicCallbackMode::OnChange,
-        [&change_count, &last_value](uint32_t, const Buffer& data) {
-            BufferView view(data.data(), data.size());
-            int32_t v = 0;
-            if (view.tryReadInt32(v)) last_value.store(v);
-            change_count.fetch_add(1);
+            int32_t value = 0;
+            if (!view.tryReadInt32(value) || value != 11) return;
+            if (first_version.load() == 0) first_version.store(update.version);
+            if (update.snapshot) {
+                snapshot_count.fetch_add(1);
+                snapshot_version.store(update.version);
+            } else {
+                update_count.fetch_add(1);
+                update_version.store(update.version);
+            }
         }, nullptr), 0);
 
     auto wait_until = [](const std::function<bool()>& pred, int timeout_ms) {
@@ -597,43 +605,40 @@ TEST_F(FullIntegrationTest, PeriodicBroadcastRetransmitsSameSampleAndHonorsModes
         return pred();
     };
 
+    // 等初始空表快照完成，确保数据面订阅已真正建立，再发布业务值。
+    ASSERT_TRUE(wait_until([&]() {
+        return reset_count.load() >= 1 && end_count.load() >= 1;
+    }, 3000));
+
     Buffer sample;
     ASSERT_TRUE(sample.writeInt32(11));
-    ASSERT_EQ(srv_.runtime.broadcast(topic_id, sample), 0);
+    ASSERT_EQ(srv_.runtime.publishTopicKey(TOPIC_NAME, 0, 0, sample), 0);
 
-    // Even if the first immediate frame races the data connection, the 100ms
-    // periodic retransmission of the same sample delivers it.
     ASSERT_TRUE(wait_until([&]() {
-        return every_count.load() >= 1 && change_count.load() >= 1;
-    }, 1500));
-    EXPECT_EQ(last_value.load(), 11);
+        return update_count.load() >= 1 && snapshot_count.load() >= 2;
+    }, 2000));
+    ASSERT_GT(first_version.load(), 0u);
+    EXPECT_EQ(snapshot_version.load(), first_version.load())
+        << "periodic snapshot must retain the key's original version";
+    EXPECT_EQ(update_version.load(), first_version.load());
+    EXPECT_EQ(update_count.load(), 1)
+        << "periodic snapshots must not look like new delta updates at the low-level API";
+    EXPECT_GE(reset_count.load(), 2);
+    EXPECT_GE(end_count.load(), 2);
 
-    // Same seq retransmissions: EveryFrame keeps receiving, OnChange ignores.
-    ASSERT_TRUE(wait_until([&]() { return every_count.load() >= 3; }, 1200));
-    EXPECT_EQ(change_count.load(), 1);
-    EXPECT_EQ(last_value.load(), 11);
-
-    // New application sample: seq advances, both modes receive immediately.
-    Buffer next;
-    ASSERT_TRUE(next.writeInt32(22));
-    const int every_before = every_count.load();
-    ASSERT_EQ(srv_.runtime.broadcast(topic_id, next), 0);
+    const int snapshots_before = snapshot_count.load();
+    const uint64_t version_before = snapshot_version.load();
     ASSERT_TRUE(wait_until([&]() {
-        return every_count.load() > every_before && change_count.load() >= 2;
-    }, 500));
-    EXPECT_EQ(last_value.load(), 22);
-
-    // Periodic retransmissions of the new sample keep same seq: only EveryFrame.
-    const int every_after_new = every_count.load();
-    ASSERT_TRUE(wait_until([&]() { return every_count.load() >= every_after_new + 2; }, 1200));
-    EXPECT_EQ(change_count.load(), 2);
-    EXPECT_EQ(last_value.load(), 22);
+        return snapshot_count.load() >= snapshots_before + 2;
+    }, 1200));
+    EXPECT_EQ(snapshot_version.load(), version_before);
+    EXPECT_EQ(first_version.load(), version_before);
+    owner.stop();
 }
 
-TEST_F(FullIntegrationTest, ApplicationBroadcastResetsPeriodicTimer) {
-    static const char* TOPIC_NAME = "periodic/reset";
-    const uint32_t topic_id = fnv1a_32(TOPIC_NAME);
-    const uint32_t period_ms = 1000;
+TEST_F(FullIntegrationTest, ApplicationUpdatesDoNotResetPeriodicTimer) {
+    static const char* TOPIC_NAME = "periodic/fixed_cadence";
+    const uint32_t period_ms = 120;
     ASSERT_EQ(srv_.runtime.publishTopic(TOPIC_NAME, 0, period_ms), 0);
 
     OmniRuntime sub;
@@ -641,14 +646,12 @@ TEST_F(FullIntegrationTest, ApplicationBroadcastResetsPeriodicTimer) {
     test::RuntimeThread owner(sub);
     ASSERT_TRUE(waitReady(sub));
 
-    std::atomic<int> count(0);
-    std::atomic<int> last_value(0);
-    ASSERT_EQ(sub.subscribeTopic(TOPIC_NAME, TopicCallbackMode::EveryFrame,
-        [&count, &last_value](uint32_t, const Buffer& data) {
-            BufferView view(data.data(), data.size());
-            int32_t v = 0;
-            if (view.tryReadInt32(v)) last_value.store(v);
-            count.fetch_add(1);
+    std::atomic<int> resets(0);
+    std::atomic<int> ends(0);
+    ASSERT_EQ(sub.subscribeTopicKey(TOPIC_NAME, 0,
+        [&](const TopicKeyedUpdate& update, const Buffer&) {
+            if (update.reset) resets.fetch_add(1);
+            if (update.snapshot_end) ends.fetch_add(1);
         }, nullptr), 0);
 
     auto wait_until = [](const std::function<bool()>& pred, int timeout_ms) {
@@ -658,48 +661,28 @@ TEST_F(FullIntegrationTest, ApplicationBroadcastResetsPeriodicTimer) {
         }
         return pred();
     };
+    ASSERT_TRUE(wait_until([&]() { return resets.load() >= 1 && ends.load() >= 1; }, 1500));
+    const int baseline = resets.load();
 
-    // Warm up until the subscription's data connection is definitely delivering.
-    Buffer warm;
-    ASSERT_TRUE(warm.writeInt32(0));
-    for (int i = 0; i < 50 && count.load() == 0; ++i) {
-        ASSERT_EQ(srv_.runtime.broadcast(topic_id, warm), 0);
-        if (wait_until([&]() { return count.load() > 0; }, 100)) break;
+    // 120ms period, publish every 20ms for 600ms: if publish reset the timer every
+    // time, no periodic snapshot could ever expire during this burst.
+    const int64_t until = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count() + 600;
+    int value = 0;
+    while (std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count() < until) {
+        Buffer sample;
+        ASSERT_TRUE(sample.writeInt32(++value));
+        ASSERT_EQ(srv_.runtime.publishTopicKey(TOPIC_NAME, 0, 0, sample), 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    ASSERT_GE(count.load(), 1);
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-
-    // First controlled sample is delivered immediately.
-    Buffer first;
-    ASSERT_TRUE(first.writeInt32(1));
-    const int base = count.load();
-    ASSERT_EQ(srv_.runtime.broadcast(topic_id, first), 0);
-    ASSERT_TRUE(wait_until([&]() { return count.load() > base; }, 300));
-    const int after_first = count.load();
-    EXPECT_EQ(last_value.load(), 1);
-
-    // Second sample 400ms later must send immediately and restart the period.
-    std::this_thread::sleep_for(std::chrono::milliseconds(400));
-    Buffer second;
-    ASSERT_TRUE(second.writeInt32(2));
-    ASSERT_EQ(srv_.runtime.broadcast(topic_id, second), 0);
-    ASSERT_TRUE(wait_until([&]() { return count.load() > after_first; }, 300));
-    const int after_second = count.load();
-    EXPECT_EQ(last_value.load(), 2);
-
-    // Without reset the timer from the first sample would fire ~600ms after the
-    // second call; with reset the next periodic refresh is ~1000ms after it.
-    std::this_thread::sleep_for(std::chrono::milliseconds(800));
-    EXPECT_EQ(count.load(), after_second)
-        << "periodic timer was not reset by application broadcast";
-
-    ASSERT_TRUE(wait_until([&]() { return count.load() >= after_second + 1; }, 700));
-    EXPECT_EQ(last_value.load(), 2);
+    EXPECT_GE(resets.load() - baseline, 3)
+        << "fixed period timer must keep firing during high-frequency publishes";
+    owner.stop();
 }
 
 TEST_F(FullIntegrationTest, ZeroPeriodBroadcastDoesNotRetransmit) {
     static const char* TOPIC_NAME = "periodic/zero";
-    const uint32_t topic_id = fnv1a_32(TOPIC_NAME);
     ASSERT_EQ(srv_.runtime.publishTopic(TOPIC_NAME, 0, 0), 0);
 
     OmniRuntime sub;
@@ -708,13 +691,17 @@ TEST_F(FullIntegrationTest, ZeroPeriodBroadcastDoesNotRetransmit) {
     ASSERT_TRUE(waitReady(sub));
 
     std::atomic<int> count(0);
-    ASSERT_EQ(sub.subscribeTopic(TOPIC_NAME, TopicCallbackMode::EveryFrame,
-        [&count](uint32_t, const Buffer&) { count.fetch_add(1); }, nullptr), 0);
+    ASSERT_EQ(sub.subscribeTopicKey(TOPIC_NAME, 0,
+        [&count](const TopicKeyedUpdate& update, const Buffer&) {
+            if (!update.reset && !update.snapshot_end && !update.removed) {
+                count.fetch_add(1);
+            }
+        }, nullptr), 0);
 
     Buffer sample;
     ASSERT_TRUE(sample.writeInt32(7));
     for (int i = 0; i < 50 && count.load() == 0; ++i) {
-        ASSERT_EQ(srv_.runtime.broadcast(topic_id, sample), 0);
+        ASSERT_EQ(srv_.runtime.publishTopicKey(TOPIC_NAME, 0, 0, sample), 0);
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     ASSERT_GE(count.load(), 1);
@@ -736,7 +723,6 @@ TEST_F(FullIntegrationTest, ZeroPeriodBroadcastDoesNotRetransmit) {
 // ============================================================
 TEST_F(FullIntegrationTest, SameTopicMultiSelectorUnsubscribeKeepsServiceLevel) {
     static const char* TOPIC_NAME = "regression/multi_selector";
-    uint32_t topic_id = fnv1a_32(TOPIC_NAME);
     ASSERT_EQ(srv_.runtime.publishTopic(TOPIC_NAME, 0, 0), 0);
 
     OmniRuntime sub;
@@ -755,14 +741,14 @@ TEST_F(FullIntegrationTest, SameTopicMultiSelectorUnsubscribeKeepsServiceLevel) 
     std::atomic<int> service_hits(0);
     std::atomic<int> instance_hits(0);
 
-    ASSERT_EQ(sub.subscribeTopic(service_selector, TOPIC_NAME, 0,
-        TopicCallbackMode::EveryFrame,
-        [&service_hits](const std::string&, const std::string&, uint32_t, const Buffer&) {
+    ASSERT_EQ(sub.subscribeTopicKey(service_selector, TOPIC_NAME, 0,
+        [&service_hits](const TopicKeyedUpdate& update, const Buffer&) {
+            if (update.reset || update.snapshot || update.snapshot_end || update.removed) return;
             service_hits.fetch_add(1, std::memory_order_release);
         }, nullptr), 0);
-    ASSERT_EQ(sub.subscribeTopic(instance_selector, TOPIC_NAME, 0,
-        TopicCallbackMode::EveryFrame,
-        [&instance_hits](const std::string&, const std::string&, uint32_t, const Buffer&) {
+    ASSERT_EQ(sub.subscribeTopicKey(instance_selector, TOPIC_NAME, 0,
+        [&instance_hits](const TopicKeyedUpdate& update, const Buffer&) {
+            if (update.reset || update.snapshot || update.snapshot_end || update.removed) return;
             instance_hits.fetch_add(1, std::memory_order_release);
         }, nullptr), 0);
 
@@ -772,7 +758,7 @@ TEST_F(FullIntegrationTest, SameTopicMultiSelectorUnsubscribeKeepsServiceLevel) 
     for (int i = 0; i < 100
          && (service_hits.load(std::memory_order_acquire) == 0
              || instance_hits.load(std::memory_order_acquire) == 0); ++i) {
-        ASSERT_EQ(srv_.runtime.broadcast(topic_id, first), 0);
+        ASSERT_EQ(srv_.runtime.publishTopicKey(TOPIC_NAME, 0, 0, first), 0);
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     ASSERT_GE(service_hits.load(std::memory_order_acquire), 1)
@@ -781,7 +767,7 @@ TEST_F(FullIntegrationTest, SameTopicMultiSelectorUnsubscribeKeepsServiceLevel) 
         << "instance-level subscription must receive before unsubscribe";
 
     // 仅取消实例级选择器
-    ASSERT_EQ(sub.unsubscribeTopic(instance_selector, TOPIC_NAME), 0);
+    ASSERT_EQ(sub.unsubscribeTopicKey(instance_selector, TOPIC_NAME), 0);
     const int service_before = service_hits.load(std::memory_order_acquire);
     const int instance_before = instance_hits.load(std::memory_order_acquire);
 
@@ -789,7 +775,7 @@ TEST_F(FullIntegrationTest, SameTopicMultiSelectorUnsubscribeKeepsServiceLevel) 
     second.writeInt32(2);
     for (int i = 0; i < 100
          && service_hits.load(std::memory_order_acquire) == service_before; ++i) {
-        ASSERT_EQ(srv_.runtime.broadcast(topic_id, second), 0);
+        ASSERT_EQ(srv_.runtime.publishTopicKey(TOPIC_NAME, 0, 0, second), 0);
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 

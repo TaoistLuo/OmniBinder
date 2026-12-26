@@ -110,18 +110,21 @@ typedef struct omni_runtime_stats_t {
 typedef int (*omni_invoke_callback_t)(uint32_t method_id,
     const omni_buffer_t* request, omni_buffer_t* response, void* user_data);
 
-/* @brief 话题广播接收回调
- * @note  data 仅在本次回调执行期间有效；不得 omni_buffer_destroy、不得跨回调保存。
- *        user_data 归调用方所有，生命周期必须覆盖订阅期间。 */
-typedef void (*omni_topic_callback_t)(uint32_t topic_id,
-    const omni_buffer_t* data, void* user_data);
+/* @brief topic keyed envelope 标记 */
+#define OMNI_TOPIC_FLAG_REMOVED      1
+#define OMNI_TOPIC_FLAG_SNAPSHOT     2
+#define OMNI_TOPIC_FLAG_RESET        4
+#define OMNI_TOPIC_FLAG_SNAPSHOT_END 8
 
-/* @brief 话题订阅回调模式
- * @note  EVERY_FRAME 每帧回调（含同 seq 周期重发）；ON_CHANGE 仅新样本版本回调 */
-typedef enum omni_topic_callback_mode_t {
-    OMNI_TOPIC_CALLBACK_EVERY_FRAME = 0,
-    OMNI_TOPIC_CALLBACK_ON_CHANGE   = 1
-} omni_topic_callback_mode_t;
+/* @brief topic keyed 更新回调
+ * @note value 仅在回调期间有效；reset/snapshot_end/removed 帧的 value 为空。
+ *       来源逻辑身份是 publisher_service + instance_id；host_id 仅端点元数据。
+ *       所有字符串指针仅在本次回调期间有效，不得保存。 */
+typedef void (*omni_topic_keyed_callback_t)(
+    uint32_t topic_id, const char* publisher_service,
+    const char* host_id, const char* instance_id,
+    uint64_t epoch, uint64_t key, uint64_t version, int flags,
+    const omni_buffer_t* value, void* user_data);
 
 /* @brief 服务实例信息（实例发现结果）
  * @note  回调传入的指针仅在本次回调执行期间有效，回调返回后不可保存。 */
@@ -484,24 +487,30 @@ void omni_runtime_stop_heartbeat(omni_runtime_t* client, const char* service_nam
  * @param[in] client     runtime 实例
  * @param[in] topic_name topic 名称
  * @param[in] idl_hash   发布者 topic IDL 哈希（由 omni-idlc 生成；传 0 表示不声明）
- * @param[in] period_ms  周期刷新间隔（ms）；0 表示每次 broadcast 只立即发一次
+ * @param[in] period_ms  周期全量快照间隔（ms）；0 表示不周期刷新
  * @return 0 成功，<0 失败 */
 int  omni_runtime_publish_topic(omni_runtime_t* client, const char* topic_name,
          uint32_t idl_hash, uint32_t period_ms);
-/* @note data 只读、归调用者所有；调用返回后可 omni_buffer_destroy。 */
-int  omni_runtime_broadcast(omni_runtime_t* client, uint32_t topic_id,
-         const omni_buffer_t* data);
-/* @brief 订阅 topic
- * @param[in] client            runtime 实例
- * @param[in] topic_name        topic 名称
- * @param[in] expected_idl_hash 订阅者期望的 topic IDL 哈希（由 omni-idlc 生成；0 表示不校验）
- * @param[in] callback          消息回调（data 仅在回调期间有效，不得释放/保存）
- * @param[in] user_data         用户数据（归调用方所有，必须覆盖订阅期间）
- * @return 0 成功；发布者哈希与期望不一致时返回 ERR_IDL_MISMATCH 且不投递数据 */
-int  omni_runtime_subscribe_topic(omni_runtime_t* client, const char* topic_name,
-         uint32_t expected_idl_hash, omni_topic_callback_mode_t mode,
-         omni_topic_callback_t callback, void* user_data);
-int  omni_runtime_unsubscribe_topic(omni_runtime_t* client, const char* topic_name);
+/* @brief 发布 topic 某 key 的最新值
+ * @note 该 key 的 version 递增并立即发送 delta；不重置 period 定时器。
+ *       value 只读、归调用者所有。 */
+int  omni_runtime_publish_topic_key(omni_runtime_t* client, const char* topic_name,
+         uint32_t idl_hash, uint64_t key, const omni_buffer_t* value);
+/* @brief 删除 topic 某 key；key 不存在也返回成功 */
+int  omni_runtime_remove_topic_key(omni_runtime_t* client, const char* topic_name,
+         uint64_t key);
+/* @brief 订阅 topic（低层 keyed envelope 回调）
+ * @note update 直接暴露 reset/snapshot/snapshot_end/removed 与 per-key version。 */
+int  omni_runtime_subscribe_topic_key(omni_runtime_t* client, const char* topic_name,
+         uint32_t expected_idl_hash, omni_topic_keyed_callback_t callback, void* user_data);
+int  omni_runtime_unsubscribe_topic_key(omni_runtime_t* client, const char* topic_name);
+/* @brief 按发布者服务选择器订阅/取消订阅 topic keyed 更新
+ * @note 与生成 C++ Proxy 的服务级选择器语义一致。 */
+int  omni_runtime_subscribe_topic_key_for_service(omni_runtime_t* client,
+         const char* publisher_service, const char* topic_name,
+         uint32_t expected_idl_hash, omni_topic_keyed_callback_t callback, void* user_data);
+int  omni_runtime_unsubscribe_topic_key_for_service(omni_runtime_t* client,
+         const char* publisher_service, const char* topic_name);
 
 /* 服务状态 watch */
 /* @brief 服务状态 watch 注册条件；instance_id 为 NULL/空表示该服务下全部实例

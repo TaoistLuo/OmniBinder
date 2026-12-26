@@ -36,6 +36,7 @@
 
 #include "omnibinder/message.h"
 #include "omnibinder/error.h"
+#include "omnibinder/runtime.h"
 #include "omnibinder/transport.h"
 
 #include <string>
@@ -53,6 +54,7 @@ bool decodeSubscribeBroadcastPayload(const Message& msg, uint32_t& topic_id,
                                      std::string& topic_name);
 bool decodeBroadcastPayload(const Message& msg, uint32_t& topic_id,
                             uint64_t& epoch, uint64_t& seq, Buffer& payload);
+bool decodeTopicEnvelope(const Buffer& raw, TopicKeyedUpdate& update, Buffer& value);
 bool decodeBoolReplyPayload(const Message& msg, bool& value);
 bool decodeUint32ReplyPayload(const Message& msg, uint32_t& value);
 bool decodeInvokeReplyPayload(const Message& msg, int32_t& status, Buffer& response);

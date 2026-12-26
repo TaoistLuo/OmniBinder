@@ -192,7 +192,27 @@ add_dependencies(test_heartbeat_reconnect service_manager)
 add_test(NAME test_heartbeat_reconnect COMMAND test_heartbeat_reconnect WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 set_tests_properties(test_heartbeat_reconnect PROPERTIES TIMEOUT 120)
 
-# 多文件同 package IDL：按包分组生成代码并在同一 runtime 注册两个服务
+# keyed topic（无独立 state）低层运行时集成测试
+add_executable(test_keyed_topic test_keyed_topic.cpp)
+target_link_libraries(test_keyed_topic PRIVATE omnibinder_static gtest gtest_main)
+add_dependencies(test_keyed_topic service_manager)
+add_test(NAME test_keyed_topic COMMAND test_keyed_topic WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+set_tests_properties(test_keyed_topic PROPERTIES TIMEOUT 60 RESOURCE_LOCK sm_port_lock)
+
+# keyed topic 多实例：同服务名不同 instance_id 的来源隔离（C++/C 生成 Proxy）
+add_executable(test_keyed_topic_multi_instance test_keyed_topic_multi_instance.cpp)
+target_link_libraries(test_keyed_topic_multi_instance PRIVATE omnibinder_static gtest gtest_main)
+add_dependencies(test_keyed_topic_multi_instance service_manager)
+omnic_generate(
+    TARGET test_keyed_topic_multi_instance
+    LANGUAGE all
+    FILES ${CMAKE_CURRENT_SOURCE_DIR}/keyed_topic_multi_instance.bidl
+    OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/keyed_multi_generated
+)
+add_test(NAME test_keyed_topic_multi_instance COMMAND test_keyed_topic_multi_instance
+         WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+set_tests_properties(test_keyed_topic_multi_instance PROPERTIES TIMEOUT 60 RESOURCE_LOCK sm_port_lock)
+
 add_executable(test_multi_file_package test_multi_file_package.cpp)
 target_link_libraries(test_multi_file_package PRIVATE omnibinder_static gtest gtest_main)
 add_dependencies(test_multi_file_package service_manager)

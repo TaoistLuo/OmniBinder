@@ -257,28 +257,19 @@ int main(int argc, char* argv[]) {
     std::printf("GetSensorCount => %d\n\n", sensor_count);
 
     std::printf("--- Topic subscriptions ---\n");
-    if (instance_id) {
-        // 实例级订阅：只接收该逻辑实例发布的广播，回调携带来源 host_id / instance_id
-        proxy.SubscribeSensorUpdateInstance(instance_id,
-            omnibinder::TopicCallbackMode::OnChange,
-            [](const std::string& host_id, const std::string& instance_id,
-               const demo::SensorUpdate& msg) {
-                std::printf("[SensorUpdate] host=%s instance=%s id=%d temp=%.2f humidity=%.2f\n",
-                            host_id.c_str(), instance_id.c_str(),
-                            msg.data.sensor_id, msg.data.temperature, msg.data.humidity);
-            });
-    } else {
-        // 服务级订阅：接收该服务全部实例发布的广播
-        proxy.SubscribeSensorUpdate(omnibinder::TopicCallbackMode::OnChange,
-            [](const demo::SensorUpdate& msg) {
-            std::printf("[SensorUpdate] id=%d temp=%.2f humidity=%.2f\n",
-                       msg.data.sensor_id, msg.data.temperature, msg.data.humidity);
-        });
-    }
+    // 服务级订阅：接收该服务全部实例发布的 topic keyed 更新。
+    proxy.SubscribeSensorUpdate([](const demo::SensorUpdateUpdate& update) {
+        if (update.reset || update.snapshot_end || update.removed) return;
+        std::printf("[SensorUpdate] id=%d temp=%.2f humidity=%.2f\n",
+                    update.value.data.sensor_id, update.value.data.temperature,
+                    update.value.data.humidity);
+    });
     // 订阅异步结果话题：服务端通过 topic 回推异步任务结果。
     // 调用异步请求 RPC，请求被接受后，真正结果会通过 AsyncResultReady 话题回推。
-    proxy.SubscribeAsyncResultReady(omnibinder::TopicCallbackMode::OnChange,
-        [](const demo::AsyncResultReady& ready) {
+    proxy.SubscribeAsyncResultReady(
+        [](const demo::AsyncResultReadyUpdate& update) {
+        if (update.reset || update.snapshot_end || update.removed) return;
+        const demo::AsyncResultReady& ready = update.value;
         std::printf("[AsyncResultReady] request_id=%d tag=%s code=%d temp=%.2f\n",
                    ready.result.request_id,
                    ready.result.client_tag.c_str(),

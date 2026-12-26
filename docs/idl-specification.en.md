@@ -291,236 +291,160 @@ int demo_SensorData_deserialize(demo_SensorData* self, omni_buffer_t* buf);
 
 ## 6. Topic definition (`topic`)
 
-Topics define the payload used for publish/subscribe broadcast.
-
-Syntax:
+Every topic is a keyed latest-only state table: `map<key, {version, value}>`. There is no
+separate `state` declaration or API. A topic without `keyed by` uses the fixed implicit key 0.
 
 ```text
 topic <Name> {
     <type> <field_name>;
     ...
 }
+
+topic <Name> keyed by <uint32|uint64> <key_name> {
+    <type> <field_name>;
+    ...
+}
 ```
 
-Example:
+`keyed by` is an optional suffix after the topic name. v1 key types are `uint32` and `uint64`;
+the key name must be a legal non-keyword identifier and must not collide with generated Update
+members (`version`, `reset`, `snapshot`, `snapshot_end`, `removed`, `value`, `flags`,
+`publisher_service`, `instance_id`) or the generated `<TopicName>Update` type name. The key is
+topic metadata, not part of the value type layout or serialized value. Generated internal
+identifiers are isolated, so key names such as `runtime`, `buf` or `s_<Topic>_topic_idl_hash`
+are valid (the generated hash reference is fully qualified and cannot be shadowed by the key
+parameter). To prevent preprocessor macro expansion from breaking generated code, key names
+must not collide with public/standard macros: `OMNI_*`/`OMNIBINDER_*`,
+`NULL`/`offsetof`/`omni_impl`, common standard macros visible to generated headers (such as
+`INT32_MAX` or `SIZE_MAX`), or generated C macros `<pkg>_<Topic>_TOPIC_ID` /
+`<pkg>_<Topic>_TOPIC_IDL_HASH`. Ordinary uppercase business names such as `ID` are valid.
+Implementation-reserved identifiers starting with double underscore or underscore + uppercase
+letter are also rejected.
 
 ```text
-topic SensorUpdate {
-    SensorData data;
-    int64      publish_time;
-}
-
-topic SystemAlert {
-    int32  alert_level;
-    string message;
-    string source;
+topic SensorSnapshot { int32 temperature_c; }
+topic GunStatus keyed by uint32 gun_id { int32 power_w; }
+service Charger {
+    publishes GunStatus period 100;
+    publishes SensorSnapshot period 1000;
 }
 ```
 
-Notes:
-
-- at the serialization layer, a `topic` is equivalent to a `struct`
-- the semantic difference is that a topic is declared through `publishes` inside a `service`
-- every topic gets a unique `topic_id` = `fnv1a_32(topic_name)`; generated code also exposes `TOPIC_ID` / `TOPIC_IDL_HASH` constants (C++) and `<pkg>_<Topic>_TOPIC_ID` / `<pkg>_<Topic>_TOPIC_IDL_HASH` macros (C)
-- the generated C `<pkg>_<Topic>_init()` zero-initializes all fields via `memset`
-
----
+- no-key topics have one slot at fixed key 0; explicit key 0 is an ordinary valid key
+- `GunStatus` can still be used as an ordinary value type; `gun_id` is not a field
+- each topic has `topic_id = fnv1a_32(topic_name)` and generated `TOPIC_ID` / `TOPIC_IDL_HASH`
+  constants (C++), or `<pkg>_<Topic>_TOPIC_ID` / `<pkg>_<Topic>_TOPIC_IDL_HASH` macros (C)
+- the topic hash includes `unkeyed` or `keyed + key type`, never the key parameter name;
+  unkeyed, uint32-keyed and uint64-keyed hashes are therefore distinct
+- generated `<Topic>Update` / `<Topic>Callback` (C++) or `<pkg>_<Topic>Update` /
+  `<pkg>_<Topic>_update_cb` (C) expose key, source identity `publisher_service`/`instance_id`,
+  version, reset, snapshot, snapshot_end, removed and value (C++ bools; C
+  `OMNI_TOPIC_FLAG_*` flags; source strings are read-only pointers valid during the callback)
 
 ## 7. Service definition (`service`)
-
-Syntax:
 
 ```text
 service <Name> {
     <return_type> <Method>(<param_type> <param_name>);
     <return_type> <Method>();
     void <Method>(<param_type> <param_name>);
-    publishes <TopicName>;
+    publishes <TopicName> [period <milliseconds>];
 }
 ```
 
-Example:
+Period and snapshot semantics:
 
-```text
-service SensorService {
-    StatusResponse SetThreshold(ControlCommand cmd);
-    SensorData     GetLatestData();
-    void           ResetSensor(int32 sensor_id);
+- `period` is a non-negative integer number of milliseconds (maximum `4294967295`) and works
+  for both unkeyed and keyed topics; it does not participate in the IDL hash
+- `period == 0` or omitted: no periodic refresh; every Publish/Remove sends its key delta/removed
+- `period > 0`: a fixed-cadence timer sends the complete current key table as authoritative
+  snapshots. Each key keeps its original version. Publish/Remove never resets the timer.
+  An empty table still sends `reset + snapshot_end`.
+- new subscription / rebind / reconnect sends `reset` -> one `snapshot` per current key
+  (with that key's current version) -> `snapshot_end`; afterwards it receives deltas/removed
+- Publish increments the key's version and immediately sends a delta. Remove of an existing
+  key increments its version and sends removed; removing a missing key succeeds as a no-op.
+  Unkeyed generated APIs pass key 0.
+- consumers ignore older versions. A periodic snapshot can repeat a version to repair loss;
+  it is not a new business change. Generated proxies expose `snapshot` and filter stale or
+  duplicate per-key versions.
+- topics are latest-only: no per-update ack/retry/history. Reliable discrete facts belong to
+  the later independent event QoS1 phase.
 
-    publishes SensorUpdate;
-    publishes SystemAlert;
-}
-```
-
-Method rules:
-
-- each method has at most one parameter; wrap multiple fields in a struct if needed
-- return type may be `void` for one-way invocation
-- parameter and return types may be primitive or user-defined struct types
-
-Generated C++ Stub shape:
+### 7.1 Generated C++ Stub
 
 ```cpp
 class SensorServiceStub : public omnibinder::Service {
 public:
     virtual StatusResponse SetThreshold(const ControlCommand& cmd) = 0;
-    virtual SensorData GetLatestData() = 0;
-    virtual void ResetSensor(int32_t sensor_id) = 0;
-
-    void BroadcastSensorUpdate(const SensorUpdate& msg);
-    void BroadcastSystemAlert(const SystemAlert& msg);
-
-    // ---- Interface info (used by the framework) ----
-    const omnibinder::InterfaceInfo& interfaceInfo() const override;
-
+    int PublishSensorSnapshot(const SensorSnapshot& value);
+    int RemoveSensorSnapshot();
+    int PublishGunStatus(std::uint32_t gun_id, const GunStatus& value);
+    int RemoveGunStatus(std::uint32_t gun_id);
 protected:
-    // Called by the framework to dispatch a request to the matching method.
-    // Returns 0 on success, non-zero as an error code.
-    int onInvoke(uint32_t method_id,
-                 const omnibinder::Buffer& request,
+    int onInvoke(uint32_t method_id, const omnibinder::Buffer& request,
                  omnibinder::Buffer& response) override;
 };
 ```
 
-> The Stub records every `publishes` topic as pending in `onStart()`;
-> runtime publishes them after `start()` connects to ServiceManager.
-> Applications only call `registerService()` and must not call `Publish<Topic>()`.
-> `Broadcast<Topic>(msg)` remains available for sending payloads.
+`onStart()` automatically calls `declarePublishedTopic("X", hash, period)` for each
+`publishes`. Applications only call `registerService()`. `PublishX` serializes and calls the
+unified `publishTopicKey`, returning 0/error; `RemoveX` calls `removeTopicKey`. The old
+`BroadcastX` API is not generated.
 
-Generated C++ Proxy shape:
+### 7.2 Generated C++ Proxy
 
 ```cpp
 class SensorServiceProxy : public omnibinder::ServiceProxyBase {
 public:
-    explicit SensorServiceProxy(omnibinder::OmniRuntime& runtime)
-        : ServiceProxyBase(runtime, "SensorService") {}
-    ~SensorServiceProxy() {}
-
-    int SetThreshold(const ControlCommand& cmd, StatusResponse& out);
-    int GetLatestData(SensorData& out);
-    void ResetSensor(int32_t sensor_id);
-
-    // Service-level: all instances published by "SensorService", callback has no source.
-    void SubscribeSensorUpdate(const std::function<void(const SensorUpdate&)>& callback);
-    // Service-level with source: callback also receives publisher host_id + instance_id.
-    void SubscribeSensorUpdateWithSource(
-        const std::function<void(const std::string& host_id,
-                                 const std::string& instance_id,
-                                 const SensorUpdate&)>& callback);
-    // Instance-level: only the selected instance, callback carries source identity.
-    void SubscribeSensorUpdateInstance(
-        const std::string& host_id, const std::string& instance_id,
-        const std::function<void(const std::string&, const std::string&,
-                                 const SensorUpdate&)>& callback);
-    void SubscribeSystemAlert(const std::function<void(const SystemAlert&)>& callback);
-
-    // connect(instance_id), setInstance(instance_id), disconnect(),
-    // isConnected(), enableAutoReconnect(), startHeartbeat(), stopHeartbeat(),
-    // OnServiceDied(), ... are inherited from ServiceProxyBase.
+    void SubscribeGunStatus(const GunStatusCallback& callback);
+    void UnsubscribeGunStatus();
+    void SubscribeSensorSnapshot(const SensorSnapshotCallback& callback);
+    void UnsubscribeSensorSnapshot();
 };
 ```
 
-Notes on topic source identity:
+`XCallback` receives `const XUpdate&` (key for keyed topics, source
+`publisher_service`/`instance_id`, version, reset/snapshot/snapshot_end/removed, value).
+Generated proxies subscribe via
+`TopicSubscriptionSelector::service(service_name_)` and low-level `subscribeTopicKey`,
+decode the envelope, convert the key, and maintain per-source `(publisher_service, instance_id)`
+per-key version filters. Old
+`SubscribeX(mode, cb)`, `SubscribeXWithSource` and `SubscribeXInstance` are removed.
+For source/instance filtering use low-level `subscribeTopicKey(selector, ...)`; its
+`TopicKeyedUpdate` carries `publisher_service` and `instance_id` (`host_id` is endpoint
+metadata only). Proxy method calls/connectivity still
+use `connectionKey()` when bound to a logical instance; `host_id` is endpoint metadata.
 
-- `SubscribeX(cb)` is a service-level subscription (all instances published by that service); the callback has no source
-- `SubscribeXWithSource(cb)` / `SubscribeXInstance(instance_id, cb)` reuse the same runtime callback type `TopicSourceCallback`, passing `host_id` + `instance_id` as separate arguments, and **do not change the broadcast message payload**; `host_id` is source metadata only, not a logical selector
-- a service-level subscription opens one data-plane connection per publisher instance; an instance-level subscription accepts only the selected instance
-- same-name topics published by different services do not cross-deliver (topic identity is publisher service name + topic name)
-- when a proxy is bound to a logical instance via `connect(instance_id)` / `setInstance(instance_id)`, its method calls address the data-plane connection keyed by `makeServiceConnectionKey(name, instance_id)`; generated methods use `connectionKey()`. `host_id` is endpoint metadata and does not participate in the key
+### 7.3 Generated C API
 
-Generated C API shape:
-
-`omni_impl` is a marker macro from `omnibinder_c.h` that expands to `void`.
-Generated headers declare `<pkg>_<Service>_impl_*()` with it; define those bodies in
-your `.c` file. `stub_create()` binds them into the internal callback table, so you
-never need to memset or assign callbacks manually. A missing implementation produces
-an `undefined reference to ..._impl_...` link error.
-
-
-```c
-/* ---- Stub implementation declarations (define bodies externally) ---- */
-omni_impl demo_SensorService_impl_set_threshold(
-    const struct demo_ControlCommand* cmd,
-    common_StatusResponse* result, void* user_data);
-omni_impl demo_SensorService_impl_get_latest_data(
-    struct demo_SensorData* result, void* user_data);
-omni_impl demo_SensorService_impl_reset_sensor(
-    int32_t sensor_id, void* user_data);
-
-/* Default entry point: binds every *_impl_*; a missing implementation is a link error. */
-omni_service_t* demo_SensorService_stub_create(void* user_data);
-void demo_SensorService_stub_destroy(omni_service_t* svc);
-
-/* Broadcast */
-void demo_SensorService_broadcast_sensor_update(
-    omni_runtime_t* runtime, const demo_SensorUpdate* msg);
-
-/* ---- Proxy struct and functions ---- */
-typedef struct demo_SensorService_proxy {
-    omni_runtime_t* runtime;
-    int connected;
-    int auto_reconnect_enabled;
-    uint32_t reconnect_interval_ms;
-    void (*death_callback)(void* user_data);
-    void* death_user_data;
-    void* _sub_ctxs[8];          /* at most 8 topic subscriptions */
-    const char* _sub_topics[8];
-    int _sub_ctx_count;
-    int instance_bound;
-    char instance_host_id[257];  /* MAX_SERVICE_NAME_LENGTH + 1 */
-    char instance_id[257];
-} demo_SensorService_proxy;
-
-void demo_SensorService_proxy_init(demo_SensorService_proxy* p, omni_runtime_t* runtime);
-int  demo_SensorService_proxy_set_instance(demo_SensorService_proxy* p,
-                                           const char* host_id, const char* instance_id);
-void demo_SensorService_proxy_disconnect(demo_SensorService_proxy* p);
-
-/* Method names are snake_case; IDL void methods also return void in the C proxy. */
-int  demo_SensorService_proxy_set_threshold(demo_SensorService_proxy* p,
-                                            const struct demo_ControlCommand* cmd,
-                                            common_StatusResponse* result);
-
-int  demo_SensorService_proxy_get_latest_data(demo_SensorService_proxy* p,
-                                              struct demo_SensorData* result);
-
-int  demo_SensorService_proxy_subscribe_sensor_update(
-    demo_SensorService_proxy* p,
-    void (*callback)(const demo_SensorUpdate* msg, void* user_data),
-    void* user_data);
-```
-
-After `..._proxy_set_instance_id()` (or the compatibility `..._proxy_set_instance()`), the C proxy routes its method calls through `omni_runtime_invoke_instance` / `omni_runtime_invoke_oneway_instance`, and its auto-reconnect / heartbeat / service-state watch through the logical instance connection key (`omni_runtime_service_connection_key(...)`) and `omni_runtime_watch_services(...)`. `host_id` is endpoint metadata and is not required. The C topic subscribe helper is topic-only (no source identity).
-
----
-
-### 7.1 Runtime boundary contract
-
-The generated Stub/Proxy code now follows an explicit-status runtime contract:
-
-- business methods still keep their IDL return type (`void`, primitive, struct, array, ...)
-- a generated C++ Proxy method for an IDL `void` method also returns `void` and calls `runtime_.invokeOneWay(...)`; it neither creates nor waits for a response, and cannot return serialization/submission errors through that method
-- the generated `onInvoke(...)` itself returns `int`
-- `0` means success
-- non-zero means an `ErrorCode` such as `ERR_DESERIALIZE` or `ERR_SERIALIZE`
-- generated serialization code checks the return value of every `Buffer::writeXxx()` call instead of assuming writes always succeed
-
-This lets the runtime propagate decode/encode failures explicitly instead of relying on hidden side channels.
-
-`omni-cli call` is a diagnostic path and currently uses synchronous `invoke(...)`; an empty response printed by the CLI is distinct from the generated C++ Proxy's one-way contract.
-
-The generated C runtime callback contract is also explicit-status based:
+Generated values remain `<pkg>_<Topic>` with init/destroy/copy/serialize/deserialize. Topic
+updates and functions use the same envelope/runtime as C++:
 
 ```c
-typedef int (*omni_invoke_callback_t)(uint32_t method_id,
-    const omni_buffer_t* request, omni_buffer_t* response, void* user_data);
+typedef struct demo_GunStatusUpdate {
+    uint32_t gun_id;
+    const char* publisher_service; /* source service, callback lifetime only */
+    const char* instance_id;       /* source instance id, callback lifetime only */
+    uint64_t version;
+    uint8_t flags;  /* OMNI_TOPIC_FLAG_REMOVED/SNAPSHOT/RESET/SNAPSHOT_END */
+    demo_GunStatus value;
+} demo_GunStatusUpdate;
+typedef void (*demo_GunStatus_update_cb)(const demo_GunStatusUpdate*, void*);
+
+int demo_Charger_publish_gun_status(
+    omni_runtime_t* _omni_runtime, uint32_t _omni_key, const demo_GunStatus* _omni_value);
+int demo_Charger_remove_gun_status(omni_runtime_t* _omni_runtime, uint32_t _omni_key);
+int demo_Charger_proxy_subscribe_gun_status(
+    demo_Charger_proxy* p, demo_GunStatus_update_cb callback, void* user_data);
+int demo_Charger_proxy_unsubscribe_gun_status(demo_Charger_proxy* p);
 ```
 
-C handler typedefs are `void`-returning with out parameters (`<pkg>_<Service>_<snake_method>_handler_t`; `string`/`bytes` results use `char**`/`uint8_t**` plus `uint32_t*`), and `<pkg>_<Service>_stub_create()` binds the user-provided `<pkg>_<Service>_impl_*()` functions and registers each method id together with its IDL hash through `omni_service_add_method_ex()`.
-
-> The generated C `stub_create()` calls `omni_service_add_topic()` for every
-> `publishes` entry; topics are published automatically on service registration.
-> Applications no longer call `omni_runtime_publish_topic()`.
+Unkeyed update structs and functions omit key fields/parameters. The Proxy callback context
+keeps a per-key version table cleared on reset. Old `*_broadcast_*`, callback-mode parameters
+and raw-value callbacks are no longer generated. Runtime boundary rules still apply: methods
+return int status/error codes explicitly, generated serialization checks every write/read, and
+`stub_create()` binds all `*_impl_*` functions and registers topic hashes/periods.
 
 ## 8. Strict semantic validation
 
@@ -579,7 +503,7 @@ uint32_t fnv1a_32(const char* str) {
 
 ### 9.5 IDL compatibility hashes
 
-Besides the runtime IDs above, generated code computes an IDL hash for every method and topic (method name + parameter/return types, topic name + field types) and reports it on registration/subscription, so the runtime can verify that publisher and subscriber agree on the IDL:
+Besides the runtime IDs above, generated code computes an IDL hash for every method and topic (method name + parameter/return types, topic name + unkeyed/keyed+key-type marker + field types) and reports it on registration/subscription, so the runtime can verify that publisher and subscriber agree on the IDL:
 
 - The hash is recursive over **field types and declaration order**; field/variable names do not participate.
 - Custom types are identified by `package + type name` and all their field types are expanded recursively.

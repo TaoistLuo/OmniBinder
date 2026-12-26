@@ -4,6 +4,15 @@ OmniBinder 版本变更记录。版本号遵循语义化版本；协议版本独
 
 ## Unreleased
 
+### Breaking
+
+- **topic 统一为 keyed latest-only 模型，不保留兼容层**：删除独立 state 语法/API、`$state$` 命名空间和旧 raw topic 用户 API。
+- `OmniRuntime` 的 topic 数据接口改为 `publishTopicKey` / `removeTopicKey` / `subscribeTopicKey` / `unsubscribeTopicKey`；删除 `broadcast(topic_id, data)` / `omni_runtime_broadcast` 公开兼容入口。`TopicKeyedUpdate`、`TopicKeyedCallback` 与 `TopicFlag` 暴露 `publisher_service`/`instance_id` 来源身份、epoch/key/version/reset/snapshot/snapshot_end/removed；`host_id` 仅端点元数据，不参与来源键/去重/reset。
+- 删除 `TopicCallbackMode`、`TopicCallback`、`TopicSourceCallback`、独立 `publishState`/`removeState`/`subscribeState`/`unsubscribeState` 与 C 侧旧 callback-mode/state API；C 端使用 `omni_topic_keyed_callback_t`、`OMNI_TOPIC_FLAG_*` 和 `omni_runtime_*_topic_key`。
+- 所有 topic 使用同一存储 `map<key,{version,value}>`；无 key topic 固定 key=0。`period > 0` 定时发送完整 key 表权威快照（reset + 所有 snapshot + snapshot_end），保持每 key 原 version，且 publish/remove 不重置周期 timer；空表也发送 reset + snapshot_end。
+- IDL 恢复只有 `topic`：新增可选后缀 `topic X keyed by uint32|uint64 key_name`；key 类型只支持 uint32/uint64，key 不属于 value 布局。topic hash 加入 `unkeyed` 或 `keyed + key 类型`，不含 key 参数名。
+- 所有 topic 的 C++ 生成接口改为 Update/Callback + Stub `PublishX`/`RemoveX` + Proxy `SubscribeX`/`UnsubscribeX`；删除 `BroadcastX`、`SubscribeX(mode, cb)`、`WithSource`、`Instance`。C 生成对应 Update/flags/callback、publish/remove、proxy subscribe/unsubscribe，删除 `*_broadcast_*` 与 mode 参数。生成 Proxy 按 `(publisher_service, instance_id)` 隔离来源与 per-key version 去重；`Update` 暴露 `publisher_service`/`instance_id`。生成代码对 key 名做标识符隔离（包括完全限定 topic hash 引用），并拒绝与固定 Update 成员、`<Topic>Update` 类型名冲突、C/C++ 关键字（含替代关键字）或会触发预处理宏展开的 key 名（公共/标准宏、生成 C 的 TOPIC 宏等；普通全大写业务名如 `ID` 合法）。订阅请求发出后若失败会完整回滚本次新建的控制面登记与数据面绑定；同 selector 已有订阅时失败只保留旧订阅，不误删旧回调。已有工程必须用新版 `omni-idlc` 重新生成并改调用点。
+
 ### Added
 
 - **固定共享 RPC 回调线程池（可选）**：`OmniRuntime::setWorkerThreads(N)` / `omni_runtime_set_worker_threads()` 可在 `start()` 前启用固定 N 个共享 worker（运行期不扩容）；启用后所有本地服务的 `onInvoke` / `onInvokeOneWay` 在固定池中按主流 RPC 语义**完全并发执行**，同一服务/同一方法也可能同时执行，**业务实现者必须保证回调线程安全（强约束）**；owner 线程只做 I/O/控制面/心跳/timer/响应发送；回调内允许同步调用其它服务/方法（占用当前 worker，如 `A.a -> B.a -> A.b`，需要足够 worker）；默认 0 保持原 owner 内联执行。
@@ -21,6 +30,7 @@ OmniBinder 版本变更记录。版本号遵循语义化版本；协议版本独
 - **omni-cli JSON/工具链支持 enum/union**：enum 接受名称或整数、已知值输出名称/未知值保留数字；union JSON 为单键对象或 `{}`（Unset），多键/未知分支报错；`type_resolver`、`type_codec`、`pre-code`、`sub`/`watch` 解析路径同步支持。枚举 type hash 不含值列表，union hash 包含绑定 enum 与分支签名。
 - **enum/union 打磨与边界修复**：C++ union 改用全限定枚举类型，修复 enum 或 union 命名为 `Tag` 时生成的代码无法编译；C++ union API 清理为 `get_<branch>()` 受检指针、`emplace_<branch>()` 显式默认激活、按值 `set_<branch>(T)` 移动接管，移除隐式激活与返回共享静态默认值的旧访问器；每个 enum 必须声明值 0 成员，默认构造与 C `memset _init` 始终得到合法枚举值且不依赖声明顺序；union tag 支持 `MEMBER`、`Enum.MEMBER`、`pkg.Enum.MEMBER`/`pkg.MEMBER` 限定形式并校验限定前缀；idlc 检测 C 枚举常量名跨声明/大小写折叠碰撞并给出双方来源。
 - **C 深拷贝引擎与事务化序列化**：所有生成 C 复合类型统一生成 `int *_copy(dst, src)`，逐字段分配/复制并失败清理；union 复合分支 setter 统一使用临时对象 `_init + _copy`，移除临时 Buffer 和 serialize/deserialize 拷贝路径，纯标量/enum/普通 struct/topic 退化为普通赋值。C 生成 `*_serialize` 失败时通过新增 `omni_buffer_write_position()`/`omni_buffer_set_write_position()` 回滚写游标，保持调用前缓冲前缀。
+- **统一 keyed topic 运行时与生成封装（C++/C）**：topic 的 key 表独立 latest-only、per-key version/epoch、初始/周期快照、单 key 更新/删除/重连快照、严格 IDL hash；C++/C 类型化 Update/Callback 与 Publish/Remove/Subscribe/Unsubscribe 完整接入；来源逻辑身份按 `(publisher_service, instance_id)` 隔离；统一快照构造/发送并在 TCP 半写时断连恢复；删除公开 broadcast 兼容入口；新增 keyed topic 解析/校验/hash、key 名冲突编译、多实例 C/C++ Proxy 与生成运行集成测试。
 
 ### 验证
 

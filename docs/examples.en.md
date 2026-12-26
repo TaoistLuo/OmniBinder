@@ -238,7 +238,7 @@ public:
         ready.result.request_id = request.request_id;
         ready.result.client_tag = request.client_tag;
         ...
-        BroadcastAsyncResultReady(ready);
+        PublishAsyncResultReady(ready);
         ...
     }
 };
@@ -308,8 +308,16 @@ std::vector<int32_t> ids_out = proxy.EchoIdArray(ids).value();
 
 demo::SensorArrayBundle bundle_out = proxy.EchoBundle(bundle).value();
 
-proxy.SubscribeSensorUpdate([](const demo::SensorUpdate& msg) { ... });
-proxy.SubscribeAsyncResultReady([](const demo::AsyncResultReady& msg) { ... });
+proxy.SubscribeSensorUpdate([](const demo::SensorUpdateUpdate& update) {
+    if (update.reset || update.snapshot_end || update.removed) return;
+    const demo::SensorUpdate& msg = update.value;
+    ...
+});
+proxy.SubscribeAsyncResultReady([](const demo::AsyncResultReadyUpdate& update) {
+    if (update.reset || update.snapshot_end || update.removed) return;
+    const demo::AsyncResultReady& msg = update.value;
+    ...
+});
 
 demo::AsyncRequest req;
 req.request_id = 42;
@@ -351,7 +359,7 @@ Main differences from C++:
 
 - instead of inheriting a Stub base class, implement the generated `demo_SensorService_impl_xxx(...)` functions directly
 - `demo_SensorService_stub_create(user_data)` automatically binds those generated implementations
-- use generated helper functions for broadcasting, for example `demo_SensorService_broadcast_sensor_update(...)`
+- use generated helper functions for publishing, for example `demo_SensorService_publish_sensor_update(...)`
 - strings and byte buffers are represented with pointer + length fields
 - generated structs require `_init()` / `_destroy()` lifecycle management
 
@@ -973,7 +981,9 @@ int main() {
     printf("Response: code=%d message=%s\n", resp.code, resp.message.c_str());
 
     // Subscribe to broadcast
-    proxy.SubscribeStatusUpdate([](const myapp::StatusUpdate& msg) {
+    proxy.SubscribeStatusUpdate([](const myapp::StatusUpdateUpdate& update) {
+        if (update.reset || update.snapshot_end || update.removed) return;
+        const myapp::StatusUpdate& msg = update.value;
         printf("[Broadcast] id=%d status=%s\n", msg.id, msg.status.c_str());
     });
 

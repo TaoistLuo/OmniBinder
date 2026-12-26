@@ -71,7 +71,10 @@ int main(int argc, char* argv[]) {
         demo::Update update;
         update.value = ++counter;
         update.text = "tick";
-        service.BroadcastUpdate(update);
+        int ret = service.PublishUpdate(update);
+        if (ret != 0) {
+            std::fprintf(stderr, "PublishUpdate failed: %d\n", ret);
+        }
         std::printf("publish Update value=%d text=%s\n", update.value, update.text.c_str());
     }
 

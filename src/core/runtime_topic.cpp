@@ -1,5 +1,6 @@
 #include "core/omni_runtime.h"
 #include "core/runtime_helpers.h"
+#include "omnibinder/buffer_view.h"
 #include "omnibinder/log.h"
 
 #include <algorithm>
@@ -15,18 +16,9 @@ TopicRuntime::SubscriptionSelector toRuntimeSelector(
     const TopicSubscriptionSelector& selector) {
     TopicRuntime::SubscriptionSelector runtime_selector;
     runtime_selector.publisher_service = selector.publisher_service;
-    runtime_selector.host_id = selector.host_id;
     runtime_selector.instance_id = selector.instance_id;
     runtime_selector.instance_level = selector.instance_level;
     return runtime_selector;
-}
-
-bool copyBufferPayload(const Buffer& src, Buffer& dst) {
-    dst.clear();
-    if (src.size() == 0) {
-        return true;
-    }
-    return dst.writeRaw(src.data(), src.size());
 }
 
 uint8_t selectorWireMode(const TopicSubscriptionSelector& selector) {
@@ -54,6 +46,70 @@ bool validWatchRequests(const std::vector<ServiceWatchRequest>& requests) {
             if (watchesOverlap(requests[i], requests[j])) return false;
         }
     }
+    return true;
+}
+
+bool encodeTopicEnvelope(uint8_t flags, uint64_t epoch, uint64_t key,
+                         uint64_t version, const Buffer& value, Buffer& out) {
+    if (value.size() > 0xFFFFFFFFu) return false;
+    out.clear();
+    return out.writeUint8(flags) && out.writeUint64(epoch) && out.writeUint64(key)
+        && out.writeUint64(version)
+        && out.writeUint32(static_cast<uint32_t>(value.size()))
+        && (value.size() == 0 || out.writeRaw(value.data(), value.size()));
+}
+
+bool fillBroadcastPayload(Message& msg, uint32_t topic_id, uint64_t epoch,
+                          uint64_t seq, const Buffer& data) {
+    return data.size() <= 0xFFFFFFFFu
+        && msg.payload.writeUint32(topic_id) && msg.payload.writeUint64(epoch)
+        && msg.payload.writeUint64(seq)
+        && msg.payload.writeUint32(static_cast<uint32_t>(data.size()))
+        && (data.size() == 0 || msg.payload.writeRaw(data.data(), data.size()));
+}
+
+struct TopicSnapshotFrame {
+    uint64_t seq;
+    Buffer   envelope;
+};
+
+// 快照帧只依赖 topic 状态，先整体构造再发送，发送期间的回调重入不会影响已构造帧。
+bool buildTopicSnapshotFrames(TopicPublishState& state,
+                              std::vector<TopicSnapshotFrame>& frames) {
+    frames.clear();
+    const uint64_t epoch = state.epoch;
+    Buffer empty;
+    TopicSnapshotFrame reset;
+    ++state.seq;
+    if (state.seq == 0) state.seq = 1;
+    reset.seq = state.seq;
+    if (!encodeTopicEnvelope(TOPIC_FLAG_RESET | TOPIC_FLAG_SNAPSHOT,
+                             epoch, 0, 0, empty, reset.envelope)) {
+        return false;
+    }
+    frames.push_back(std::move(reset));
+    for (std::map<uint64_t, TopicKeyValue>::const_iterator kit = state.values.begin();
+         kit != state.values.end(); ++kit) {
+        TopicSnapshotFrame entry;
+        ++state.seq;
+        if (state.seq == 0) state.seq = 1;
+        entry.seq = state.seq;
+        if (!encodeTopicEnvelope(TOPIC_FLAG_SNAPSHOT, epoch, kit->first,
+                                 kit->second.version, kit->second.value,
+                                 entry.envelope)) {
+            return false;
+        }
+        frames.push_back(std::move(entry));
+    }
+    TopicSnapshotFrame end;
+    ++state.seq;
+    if (state.seq == 0) state.seq = 1;
+    end.seq = state.seq;
+    if (!encodeTopicEnvelope(TOPIC_FLAG_SNAPSHOT_END, epoch, 0, 0, empty,
+                             end.envelope)) {
+        return false;
+    }
+    frames.push_back(std::move(end));
     return true;
 }
 
@@ -266,7 +322,7 @@ TopicPublishState& OmniRuntime::Impl::ensureTopicPublish(
     if (state.epoch == 0) {
         state.epoch = newPublishEpoch();
         state.seq = 0;
-        state.has_payload = false;
+        state.version_seq = 0;
         state.timer_id = 0;
     }
     state.topic_name = topic_name;
@@ -275,9 +331,15 @@ TopicPublishState& OmniRuntime::Impl::ensureTopicPublish(
         state.owner_service = owner_service;
     }
     state.idl_hash = idl_hash;
-    state.period_ms = period_ms;
+    if (state.period_ms != period_ms) {
+        cancelTopicPublishTimer(state);
+        state.period_ms = period_ms;
+    }
     if (state.period_ms == 0) {
         cancelTopicPublishTimer(state);
+    } else if (state.timer_id == 0) {
+        // 固定周期 timer 只创建一次；publish/remove 更新绝不重置它。
+        scheduleTopicPublishTimer(topic_name, state.period_ms);
     }
     return state;
 }
@@ -292,12 +354,11 @@ void OmniRuntime::Impl::scheduleTopicPublishTimer(const std::string& topic_name,
         return;
     }
     if (state->timer_id > 0) {
-        loop_->cancelTimer(state->timer_id);
-        state->timer_id = 0;
+        return;
     }
     const uint32_t timer_id = loop_->addTimer(delay_ms, [this, topic_name]() {
         this->onTopicPublishTimer(topic_name);
-    }, false);
+    }, true);
     state = findTopicPublish(topic_name);
     if (state) {
         state->timer_id = timer_id;
@@ -311,34 +372,17 @@ void OmniRuntime::Impl::onTopicPublishTimer(const std::string& topic_name) {
     if (it == topic_publishes_.end()) {
         return;
     }
-    it->second.timer_id = 0;
     const uint32_t period_ms = it->second.period_ms;
     if (period_ms == 0) {
         return;
     }
-    if (!it->second.has_payload) {
-        scheduleTopicPublishTimer(topic_name, period_ms);
-        return;
-    }
-
-    // 发送期间可能触发用户回调（断连/注销/重入 Broadcast），因此先拷贝快照
+    // 发送期间可能触发用户回调（断连/注销/重入发布），先整体构造快照帧再发送。
     const uint32_t topic_id = it->second.topic_id;
     const uint64_t epoch = it->second.epoch;
-    const uint64_t seq = it->second.seq;
-    Buffer snapshot;
-    if (!copyBufferPayload(it->second.latest_payload, snapshot)) {
-        OMNI_LOG_ERROR(LOG_TAG, "topic_periodic_snapshot_copy_failed topic=%s",
-                       topic_name.c_str());
-        scheduleTopicPublishTimer(topic_name, period_ms);
-        return;
-    }
-    sendBroadcastFrame(topic_id, epoch, seq, snapshot);
-
-    // 重入可能已注销发布状态或重新调度定时器，按名重查后再决定续期
-    it = topic_publishes_.find(topic_name);
-    if (it != topic_publishes_.end() && it->second.period_ms > 0
-        && it->second.timer_id == 0 && it->second.has_payload) {
-        scheduleTopicPublishTimer(topic_name, it->second.period_ms);
+    std::vector<TopicSnapshotFrame> frames;
+    if (!buildTopicSnapshotFrames(it->second, frames)) return;
+    for (size_t i = 0; i < frames.size(); ++i) {
+        sendBroadcastFrame(topic_id, epoch, frames[i].seq, frames[i].envelope);
     }
 }
 
@@ -505,20 +549,14 @@ int OmniRuntime::Impl::publishTopicInternal(const std::string& topic_name, uint3
     return 0;
 }
 
-int OmniRuntime::Impl::broadcast(uint32_t topic_id, const Buffer& data) {
-    return callSerialized([this, topic_id, &data]() -> int {
-        return broadcastInternal(topic_id, data);
-    });
-}
-
 int OmniRuntime::Impl::broadcastInternal(uint32_t topic_id, const Buffer& data) {
     if (!initialized_) {
         return static_cast<int>(ErrorCode::ERR_NOT_INITIALIZED);
     }
     TopicPublishState* state = findTopicPublishById(topic_id);
+    std::string topic_name;
     if (!state) {
-        // 正常路径先 publishTopic 再 broadcast；防御路径按 topic_runtime 已登记信息补状态
-        std::string topic_name;
+        // 仅供内部诊断 topic：外部发布统一走 publishTopicKey(..., key=0, ...)
         std::string owner_service;
         uint32_t idl_hash = 0;
         if (!topic_runtime_.findPublishedTopic(topic_id, topic_name, owner_service, idl_hash)) {
@@ -526,35 +564,10 @@ int OmniRuntime::Impl::broadcastInternal(uint32_t topic_id, const Buffer& data) 
             owner_service.clear();
         }
         ensureTopicPublish(topic_name, topic_id, owner_service, idl_hash, 0);
-        state = findTopicPublish(topic_name);
-        if (!state) {
-            return static_cast<int>(ErrorCode::ERR_INTERNAL);
-        }
+    } else {
+        topic_name = state->topic_name;
     }
-
-    // 1. 覆盖最新快照缓存；2. 样本版本号递增（从 1 开始）；3. 立即发送；
-    // 4. period > 0 时把周期刷新定时器重置为从本次调用起算 period_ms。
-    if (!copyBufferPayload(data, state->latest_payload)) {
-        return static_cast<int>(ErrorCode::ERR_OUT_OF_MEMORY);
-    }
-    state->has_payload = true;
-    ++state->seq;
-    if (state->seq == 0) {
-        state->seq = 1;
-    }
-    const uint64_t epoch = state->epoch;
-    const uint64_t seq = state->seq;
-    const uint32_t period_ms = state->period_ms;
-    const std::string topic_name = state->topic_name;
-    if (period_ms > 0) {
-        scheduleTopicPublishTimer(topic_name, period_ms);
-    }
-
-    Buffer snapshot;
-    if (!copyBufferPayload(data, snapshot)) {
-        return static_cast<int>(ErrorCode::ERR_OUT_OF_MEMORY);
-    }
-    return sendBroadcastFrame(topic_id, epoch, seq, snapshot);
+    return publishTopicKeyInternal(topic_name, 0, 0, data, false);
 }
 
 int OmniRuntime::Impl::sendBroadcastFrame(uint32_t topic_id, uint64_t epoch,
@@ -563,11 +576,7 @@ int OmniRuntime::Impl::sendBroadcastFrame(uint32_t topic_id, uint64_t epoch,
         return static_cast<int>(ErrorCode::ERR_SERIALIZE);
     }
     Message msg(MessageType::MSG_BROADCAST, 0);
-    if (!msg.payload.writeUint32(topic_id)
-        || !msg.payload.writeUint64(epoch)
-        || !msg.payload.writeUint64(seq)
-        || !msg.payload.writeUint32(static_cast<uint32_t>(data.size()))
-        || (data.size() > 0 && !msg.payload.writeRaw(data.data(), data.size()))) {
+    if (!fillBroadcastPayload(msg, topic_id, epoch, seq, data)) {
         return static_cast<int>(ErrorCode::ERR_SERIALIZE);
     }
 
@@ -674,124 +683,272 @@ int OmniRuntime::Impl::sendBroadcastFrame(uint32_t topic_id, uint64_t epoch,
     return 0;
 }
 
-int OmniRuntime::Impl::subscribeTopic(const std::string& topic_name, uint32_t expected_idl_hash,
-                                       TopicCallbackMode mode,
-                                       const TopicCallback& on_message,
-                                       const TopicErrorCallback& on_error) {
-    return callSerialized([this, &topic_name, expected_idl_hash, mode, &on_message, &on_error]() -> int {
-        // 普通订阅 = 默认空选择器（匹配任意发布者）；回调适配为携带来源身份的签名
-        const TopicSubscriptionSelector selector;
-        // 按值捕获 on_message：该回调会被长期存入 topic_runtime_，
-        // 按引用捕获会在 subscribeTopic 返回后悬垂（约束 1）
-        const TopicSourceCallback source_cb =
-            [on_message](const std::string&, const std::string&, uint32_t topic_id,
-                         const Buffer& data) {
-                if (on_message) {
-                    on_message(topic_id, data);
-                }
-            };
-        return subscribeTopicInternal(selector, topic_name, expected_idl_hash, mode,
-                                      source_cb, on_error);
+int OmniRuntime::Impl::sendTopicFrameToClient(
+    LocalServiceEntry* entry, int client_id, bool is_shm, uint32_t topic_id,
+    uint64_t epoch, uint64_t seq, const Buffer& data) {
+    if (!entry || data.size() > 0xFFFFFFFFu) return static_cast<int>(ErrorCode::ERR_SERIALIZE);
+    std::map<int, IMessageConnection*>::iterator cit = entry->clients.find(client_id);
+    if (cit == entry->clients.end() || !cit->second) {
+        return static_cast<int>(ErrorCode::ERR_CONNECTION_CLOSED);
+    }
+    Message msg(MessageType::MSG_BROADCAST, 0);
+    if (!fillBroadcastPayload(msg, topic_id, epoch, seq, data)) {
+        return static_cast<int>(ErrorCode::ERR_SERIALIZE);
+    }
+    Buffer send_buf;
+    if (!msg.serialize(send_buf)) return static_cast<int>(ErrorCode::ERR_SERIALIZE);
+    if (is_shm) {
+        return cit->second->send(send_buf.data(), send_buf.size())
+            == static_cast<int>(send_buf.size()) ? 0
+            : static_cast<int>(ErrorCode::ERR_SEND_FAILED);
+    }
+    return cit->second->sendAll(send_buf.data(), send_buf.size(), 0, NULL) == 0
+        ? 0 : static_cast<int>(ErrorCode::ERR_SEND_FAILED);
+}
+
+int OmniRuntime::Impl::sendTopicSnapshot(LocalServiceEntry* entry,
+                                         const std::string& service_name,
+                                         int client_id, bool is_shm,
+                                         uint32_t topic_id) {
+    TopicPublishState* state = findTopicPublishById(topic_id);
+    if (!state) return 0;
+    const uint64_t epoch = state->epoch;
+    std::vector<TopicSnapshotFrame> frames;
+    if (!buildTopicSnapshotFrames(*state, frames)) {
+        return static_cast<int>(ErrorCode::ERR_SERIALIZE);
+    }
+    for (size_t i = 0; i < frames.size(); ++i) {
+        const int ret = sendTopicFrameToClient(entry, client_id, is_shm, topic_id,
+                                               epoch, frames[i].seq, frames[i].envelope);
+        if (ret != 0) {
+            OMNI_LOG_WARN(LOG_TAG,
+                          "topic_snapshot_entry_send_failed topic_id=0x%08x client=%d err=%d",
+                          topic_id, client_id, ret);
+            // TCP 半写会破坏字节流边界；与普通广播一致，直接断连交由重连重放订阅。
+            if (!is_shm && ret == static_cast<int>(ErrorCode::ERR_SEND_FAILED)) {
+                onServiceClientDisconnected(service_name, client_id);
+            }
+            return ret;
+        }
+    }
+    return 0;
+}
+
+int OmniRuntime::Impl::publishTopicKeyInternal(const std::string& topic_name,
+                                               uint32_t idl_hash, uint64_t key,
+                                               const Buffer& value, bool removed) {
+    if (!initialized_) return static_cast<int>(ErrorCode::ERR_NOT_INITIALIZED);
+    if (topic_name.empty()) return static_cast<int>(ErrorCode::ERR_INVALID_PARAM);
+    TopicPublishState* state = findTopicPublish(topic_name);
+    if (!state) {
+        if (removed) return 0;
+        int ret = publishTopicInternal(topic_name, idl_hash, 0);
+        if (ret != 0) return ret;
+        state = findTopicPublish(topic_name);
+        if (!state) return static_cast<int>(ErrorCode::ERR_INTERNAL);
+    }
+    if (!removed && idl_hash != 0) {
+        if (state->idl_hash != 0 && state->idl_hash != idl_hash) {
+            return static_cast<int>(ErrorCode::ERR_IDL_MISMATCH);
+        }
+        state->idl_hash = idl_hash;
+    }
+    if (!removed && value.size() > 0xFFFFFFFFu) {
+        return static_cast<int>(ErrorCode::ERR_SERIALIZE);
+    }
+
+    std::map<uint64_t, TopicKeyValue>::iterator old = state->values.find(key);
+    uint64_t version = 0;
+    if (removed) {
+        if (old == state->values.end()) return 0;
+        state->values.erase(old);
+        ++state->version_seq;
+        if (state->version_seq == 0) state->version_seq = 1;
+        version = state->version_seq;
+    } else {
+        TopicKeyValue entry;
+        entry.value.assign(value.data(), value.size());
+        ++state->version_seq;
+        if (state->version_seq == 0) state->version_seq = 1;
+        entry.version = state->version_seq;
+        version = entry.version;
+        state->values[key] = std::move(entry);
+    }
+    ++state->seq;
+    if (state->seq == 0) state->seq = 1;
+    const uint64_t frame_seq = state->seq;
+    Buffer empty;
+    const Buffer& payload = removed ? empty : value;
+    Buffer envelope;
+    if (!encodeTopicEnvelope(removed ? TOPIC_FLAG_REMOVED : 0,
+                             state->epoch, key, version, payload, envelope)) {
+        return static_cast<int>(ErrorCode::ERR_SERIALIZE);
+    }
+    const uint32_t topic_id = state->topic_id;
+    const uint64_t epoch = state->epoch;
+    // sendBroadcastFrame 可能触发断连/用户回调；之后不再解引用 state。
+    return sendBroadcastFrame(topic_id, epoch, frame_seq, envelope);
+}
+
+int OmniRuntime::Impl::publishTopicKey(const std::string& topic_name, uint32_t idl_hash,
+                                       uint64_t key, const Buffer& value) {
+    return callSerialized([this, &topic_name, idl_hash, key, &value]() -> int {
+        return publishTopicKeyInternal(topic_name, idl_hash, key, value, false);
     });
 }
 
-int OmniRuntime::Impl::unsubscribeTopic(const std::string& topic_name) {
-    return callSerialized([this, &topic_name]() -> int {
-        return unsubscribeTopicInternal(TopicSubscriptionSelector(), topic_name);
+int OmniRuntime::Impl::removeTopicKey(const std::string& topic_name, uint64_t key) {
+    return callSerialized([this, &topic_name, key]() -> int {
+        return publishTopicKeyInternal(topic_name, 0, key, Buffer(), true);
     });
-}
-
-// ============================================================
-// 话题订阅（普通订阅 = 默认空选择器；选择器订阅 = 服务级 / 实例级）
-// ============================================================
-
-int OmniRuntime::Impl::subscribeTopic(const TopicSubscriptionSelector& selector,
-                                      const std::string& topic_name,
-                                      uint32_t expected_idl_hash,
-                                      TopicCallbackMode mode,
-                                      const TopicSourceCallback& on_message,
-                                      const TopicErrorCallback& on_error) {
-    return callSerialized(
-        [this, &selector, &topic_name, expected_idl_hash, mode, &on_message, &on_error]() -> int {
-            return subscribeTopicInternal(selector, topic_name, expected_idl_hash, mode,
-                                          on_message, on_error);
-        });
 }
 
 int OmniRuntime::Impl::subscribeTopicInternal(
     const TopicSubscriptionSelector& selector, const std::string& topic_name,
-    uint32_t expected_idl_hash, TopicCallbackMode mode,
-    const TopicSourceCallback& callback, const TopicErrorCallback& on_error) {
-    if ((selector.publisher_service.empty() && selector.instance_level)
-        || (mode != TopicCallbackMode::EveryFrame && mode != TopicCallbackMode::OnChange)) {
+    uint32_t expected_idl_hash, const TopicKeyedCallback& callback,
+    const TopicErrorCallback& on_error) {
+    if ((selector.publisher_service.empty() && selector.instance_level) || !callback) {
         return static_cast<int>(ErrorCode::ERR_INVALID_PARAM);
     }
     const TopicRuntime::SubscriptionSelector runtime_selector =
         toRuntimeSelector(selector);
 
-    // 期望哈希必须在发起 SM 请求前登记：SM 可能在应答之后紧接推送
-    // MSG_TOPIC_PUBLISHER_NOTIFY，且两者可能在同一次 socket 读取中被连续分发，
-    // 通知处理需要能查到期望哈希才能完成严格校验
-    topic_runtime_.setExpectedSubscriptionHash(topic_name, runtime_selector,
-                                               expected_idl_hash);
-
+    // 订阅记录（期望哈希、回调、错误回调）必须在发起 SM 请求前登记：
+    // 1. SM 可能在应答之后紧接推送 MSG_TOPIC_PUBLISHER_NOTIFY，同一次 socket
+    //    读取内就要能查到期望哈希完成严格校验；
+    // 2. publisher 收到通知后可能立即发送 period=0 的初始快照，数据面帧先于
+    //    SM 应答被本端 event-loop 处理时也必须已有订阅回调，不能丢弃首帧快照。
     Message msg(MessageType::MSG_SUBSCRIBE_TOPIC, allocSequence());
     msg.payload.writeString(topic_name);
     // 空选择器（普通订阅）不写选择器字段，保持既有线协议
     if (!selector.publisher_service.empty()
         && !writeTopicSubscriptionSelector(msg.payload, selectorWireMode(selector),
-                                           selector.publisher_service, selector.host_id,
+                                           selector.publisher_service, std::string(),
                                            selector.instance_id)) {
-        topic_runtime_.forgetSubscription(topic_name, runtime_selector);
         return static_cast<int>(ErrorCode::ERR_SERIALIZE);
     }
+
+    // 同 selector 已有订阅时在请求期间保持旧回调/期望哈希不动：SM 会拒绝重复订阅，
+    // 在途 publisher notify 仍按旧状态校验，失败时不误删旧订阅与数据面绑定。
+    const bool had_previous =
+        topic_runtime_.hasSubscription(topic_name, runtime_selector);
+    if (!had_previous) {
+        topic_runtime_.rememberSubscription(topic_name, runtime_selector, callback,
+                                            expected_idl_hash);
+        topic_runtime_.setErrorCallback(topic_name, runtime_selector, on_error);
+    }
+
+    // 请求发出后的失败：旧订阅存在时保持原样；否则完整回滚本次新建的本地回调、
+    // 控制面登记与等待期间可能已建立的数据面绑定。
+    const auto rollback_attempt = [&]() {
+        if (!had_previous) {
+            rollbackNewTopicSubscription(selector, topic_name);
+        }
+    };
 
     Message reply;
     int ret = sendSMRequestAndWaitReply(msg, reply);
     if (ret != 0) {
-        topic_runtime_.forgetSubscription(topic_name, runtime_selector);
+        rollback_attempt();
         return ret;
     }
 
     Buffer reply_payload(reply.payload.data(), reply.payload.size());
     bool accepted = false;
     if (!reply_payload.tryReadBool(accepted)) {
-        topic_runtime_.forgetSubscription(topic_name, runtime_selector);
+        rollback_attempt();
         return static_cast<int>(ErrorCode::ERR_DESERIALIZE);
     }
     if (!accepted) {
-        topic_runtime_.forgetSubscription(topic_name, runtime_selector);
+        rollback_attempt();
         return static_cast<int>(ErrorCode::ERR_REGISTER_FAILED);
     }
     uint32_t publisher_idl_hash = 0;
     if (reply_payload.remaining() >= sizeof(uint32_t)
         && !reply_payload.tryReadUint32(publisher_idl_hash)) {
-        topic_runtime_.forgetSubscription(topic_name, runtime_selector);
+        rollback_attempt();
         return static_cast<int>(ErrorCode::ERR_DESERIALIZE);
     }
 
-    // 严格 topic 哈希校验：发布者已上线且声明了哈希时，必须与订阅者期望一致。
-    // 发布者尚未上线（SM 返回 0）时延迟到 MSG_TOPIC_PUBLISHER_NOTIFY 再校验。
     if (expected_idl_hash != 0 && publisher_idl_hash != 0
         && publisher_idl_hash != expected_idl_hash) {
         OMNI_LOG_WARN(LOG_TAG,
                       "topic_idl_mismatch topic=%s expected_hash=0x%08x publisher_hash=0x%08x",
                       topic_name.c_str(), expected_idl_hash, publisher_idl_hash);
-        unsubscribeTopicInternal(selector, topic_name);
+        rollback_attempt();
         return static_cast<int>(ErrorCode::ERR_IDL_MISMATCH);
     }
 
-    topic_runtime_.rememberSubscription(topic_name, runtime_selector, callback,
-                                        expected_idl_hash, mode);
-    topic_runtime_.setErrorCallback(topic_name, runtime_selector, on_error);
+    if (had_previous) {
+        topic_runtime_.rememberSubscription(topic_name, runtime_selector, callback,
+                                            expected_idl_hash);
+        topic_runtime_.setErrorCallback(topic_name, runtime_selector, on_error);
+    }
     return 0;
 }
 
-int OmniRuntime::Impl::unsubscribeTopic(const TopicSubscriptionSelector& selector,
-                                        const std::string& topic_name) {
+int OmniRuntime::Impl::subscribeTopicKey(const std::string& topic_name,
+                                         uint32_t expected_idl_hash,
+                                         const TopicKeyedCallback& callback,
+                                         const TopicErrorCallback& on_error) {
+    return callSerialized([this, &topic_name, expected_idl_hash, &callback, &on_error]() -> int {
+        const TopicSubscriptionSelector selector;
+        return subscribeTopicInternal(selector, topic_name, expected_idl_hash,
+                                      callback, on_error);
+    });
+}
+
+int OmniRuntime::Impl::subscribeTopicKey(const TopicSubscriptionSelector& selector,
+                                         const std::string& topic_name,
+                                         uint32_t expected_idl_hash,
+                                         const TopicKeyedCallback& callback,
+                                         const TopicErrorCallback& on_error) {
+    return callSerialized(
+        [this, &selector, &topic_name, expected_idl_hash, &callback, &on_error]() -> int {
+            return subscribeTopicInternal(selector, topic_name, expected_idl_hash,
+                                          callback, on_error);
+        });
+}
+
+int OmniRuntime::Impl::unsubscribeTopicKey(const std::string& topic_name) {
+    return callSerialized([this, &topic_name]() -> int {
+        return unsubscribeTopicInternal(TopicSubscriptionSelector(), topic_name);
+    });
+}
+
+int OmniRuntime::Impl::unsubscribeTopicKey(const TopicSubscriptionSelector& selector,
+                                           const std::string& topic_name) {
     return callSerialized([this, &selector, &topic_name]() -> int {
         return unsubscribeTopicInternal(selector, topic_name);
     });
+}
+
+// ============================================================
+// 话题取消订阅绑定
+// ============================================================
+
+void OmniRuntime::Impl::rollbackNewTopicSubscription(
+    const TopicSubscriptionSelector& selector, const std::string& topic_name) {
+    const TopicRuntime::SubscriptionSelector runtime_selector =
+        toRuntimeSelector(selector);
+    Message msg(MessageType::MSG_UNSUBSCRIBE_TOPIC, allocSequence());
+    bool valid = msg.payload.writeString(topic_name);
+    if (valid && !selector.publisher_service.empty()) {
+        valid = writeTopicSubscriptionSelector(msg.payload, selectorWireMode(selector),
+                                               selector.publisher_service, std::string(),
+                                               selector.instance_id);
+    }
+    // 该请求是失败订阅的清理：SM 仍在线时尽力撤销可能已被受理的订阅；
+    // 直接走控制通道发送，不触发 sendToSM 的自动重连流程。
+    if (valid && sm_channel_.isConnected()) {
+        if (!sm_channel_.sendMessageWithinTimeout(msg, 200, NULL)) {
+            // TCP 半写会破坏控制面帧边界。这里不立即递归重连，但必须关闭
+            // 坏连接并标记重连，交给后续心跳/API 恢复，不能吞掉发送失败。
+            dropServiceManagerConnection();
+        }
+    }
+    topic_runtime_.forgetSubscription(topic_name, runtime_selector);
+    removeTopicSubscriptionBindingForSelector(runtime_selector, topic_name);
 }
 
 int OmniRuntime::Impl::unsubscribeTopicInternal(
@@ -803,7 +960,7 @@ int OmniRuntime::Impl::unsubscribeTopicInternal(
     msg.payload.writeString(topic_name);
     if (!selector.publisher_service.empty()
         && !writeTopicSubscriptionSelector(msg.payload, selectorWireMode(selector),
-                                           selector.publisher_service, selector.host_id,
+                                           selector.publisher_service, std::string(),
                                            selector.instance_id)) {
         return static_cast<int>(ErrorCode::ERR_SERIALIZE);
     }

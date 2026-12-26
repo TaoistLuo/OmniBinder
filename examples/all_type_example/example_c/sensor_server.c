@@ -300,7 +300,10 @@ omni_impl demo_SensorService_impl_request_latest_data_async(
     fill_status(&ready.result.status, 0, "async_ok");
     fill_sensor_data(&ready.result.data, request->request_id, "AsyncRoom");
     ready.publish_time = (int64_t)time(NULL);
-    demo_SensorService_broadcast_async_result_ready(runtime, &ready);
+    int publish_ret = demo_SensorService_publish_async_result_ready(runtime, &ready);
+    if (publish_ret != 0) {
+        fprintf(stderr, "publish_async_result_ready failed: %d\n", publish_ret);
+    }
     demo_AsyncResultReady_destroy(&ready);
     fill_status(result, 0, "accepted");
 }
@@ -385,7 +388,10 @@ int main(int argc, char* argv[]) {
             demo_SensorUpdate_init(&msg);
             fill_sensor_data(&msg.data, 1, "Room-A");
             msg.publish_time = (int64_t)time(NULL);
-            demo_SensorService_broadcast_sensor_update(runtime, &msg);
+            int publish_ret = demo_SensorService_publish_sensor_update(runtime, &msg);
+            if (publish_ret != 0) {
+                fprintf(stderr, "publish_sensor_update failed: %d\n", publish_ret);
+            }
             demo_SensorUpdate_destroy(&msg);
         }
     }

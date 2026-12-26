@@ -23,7 +23,7 @@
 - 连接管理：`connectService()`、`connectServiceInstance()`、`disconnectService()`、`disconnectServiceInstance()`、`isServiceConnected()`、`isServiceInstanceConnected()`
 - RPC：`invoke()`、`invokeOneWay()`
 - 服务状态 watch：`watchServices()`、`unwatchServices()`
-- 话题：`publishTopic()`、`broadcast()`、`subscribeTopic()`、`unsubscribeTopic()`（含 `TopicSubscriptionSelector` 重载）
+- 话题：`publishTopic()`、`publishTopicKey()`、`removeTopicKey()`、`subscribeTopicKey()`、`unsubscribeTopicKey()`（含 `TopicSubscriptionSelector` 重载）
 - 配置：`setHeartbeatPolicy()`、`setDefaultTimeout()`、`setWorkerThreads()`、`setWorkerQueueLimit()`、`setHostId()`、`hostId()`、`setRuntimeId()`、`runtimeId()`
 
 这里的“线程安全”含义是：
@@ -45,7 +45,7 @@
 | 连接管理 | `connectService()`、`connectServiceInstance()`、`disconnectService()`、`disconnectServiceInstance()`、`isServiceConnected()`、`isServiceInstanceConnected()` | 可从任意线程安全调用；连接建立/断开与 SM 交互由 owner event-loop 串行处理 |
 | RPC | `invoke()`、`invokeOneWay()` | 可从任意线程安全调用；同步调用允许阻塞调用线程，但内部发送/等待/状态更新由 owner event-loop 串行处理 |
 | 服务注册 | `registerService()`、`unregisterService()` | 可从任意线程安全调用；监听 socket、SHM、SM 注册状态仍由 owner event-loop 管理 |
-| topic / service watch | `publishTopic()`、`broadcast()`、`subscribeTopic()`、`unsubscribeTopic()`（含选择器重载）、`watchServices()`、`unwatchServices()` | 可从任意线程安全调用；回调注册和派发在 owner event-loop 串行处理 |
+| topic / service watch | `publishTopic()`、`publishTopicKey()`、`removeTopicKey()`、`subscribeTopicKey()`、`unsubscribeTopicKey()`（含选择器重载）、`watchServices()`、`unwatchServices()` | 可从任意线程安全调用；回调注册和派发在 owner event-loop 串行处理 |
 
 ### 2.1.2 同步阻塞 API 的额外约束
 
@@ -60,7 +60,7 @@
 - `connectServiceInstance()`
 - `watchServices()`
 - `publishTopic()`
-- `subscribeTopic()`（含选择器重载）
+- `subscribeTopicKey()`（含选择器重载）
 
 它们的当前语义是：
 
@@ -83,7 +83,7 @@
 
 以下回调统一在 owner event-loop 线程执行：
 
-- `TopicCallback` / `TopicSourceCallback`（后者携带发布者 host_id + instance_id）
+- `TopicKeyedCallback`（update 携带来源 publisher_service + instance_id；host_id 仅端点元数据）
 - `ServiceWatchCallback`（携带逻辑实例 name + instance_id 与 online 状态；host_id 仅作部署元数据）
 - 服务端 `onInvoke()` / `onInvokeOneWay()`
 - `onStart()`、`onStop()`、连接断开、topic 发布者通知等内部派发回调
@@ -99,14 +99,14 @@
 - worker 回调内允许通过生成 Proxy 同步调用其它服务/方法（包括同 runtime 本地服务），例如 `A.a -> B.a -> A.b`；每个同步等待占用当前 worker，三段链至少需要 3 个 worker；同一入口同步循环调用（如 `A.a -> B.a -> A.a`）仍禁止，会等待直至 RPC 超时；
 - worker 回调内发起的 runtime API 经内部投递队列在 owner 上执行，owner 即使在嵌套 `waitForReply` 期间也能推进这些调用；外部线程的普通 `post()` 语义保持 reply-wait 期间不执行；
 - 固定 N 线程满时请求排队、超时或返回 `ERR_BUSY`，不会扩容；
-- `TopicCallback`、`ServiceWatchCallback`、`onStart()`、`onStop()`、`onClientConnected()` 等仍由 owner 线程执行；慢 topic/watch 回调仍会阻塞 owner；
+- `TopicKeyedCallback`、`ServiceWatchCallback`、`onStart()`、`onStop()`、`onClientConnected()` 等仍由 owner 线程执行；慢 topic/watch 回调仍会阻塞 owner；
 - 服务仍有在途或排队 worker 回调时 `unregisterService()` 返回 `ERR_BUSY`；需先停止流量/等待回调完成再注销；
 - `stop()` 会丢弃尚未开始的排队请求，并等待正在执行的用户回调返回后再释放 Service/entry；若用户回调永久卡死，`stop()` 也会等待，需由进程守护重启兜底；
 - 使用固定池时尚未提供服务端队列 deadline 取消；调用方超时后，已入队的服务端请求仍可能被执行，业务需保证幂等/自行控制并发。
 
 **重要限制：**
 
-- `TopicCallback`、`ServiceWatchCallback`、`onStart()`、`onStop()` 等仍在 owner event-loop 线程执行，不建议在这些回调中再发起**同步阻塞 API**（如 `invoke()`、`lookupService()`、`subscribeTopic()`）；worker 内同步 Proxy 调用可行但会占用 worker，需按嵌套深度配置线程数并依赖 RPC 超时避免业务循环依赖
+- `TopicKeyedCallback`、`ServiceWatchCallback`、`onStart()`、`onStop()` 等仍在 owner event-loop 线程执行，不建议在这些回调中再发起**同步阻塞 API**（如 `invoke()`、`lookupService()`、`subscribeTopicKey()`）；worker 内同步 Proxy 调用可行但会占用 worker，需按嵌套深度配置线程数并依赖 RPC 超时避免业务循环依赖
 - 回调中应尽量只做轻量处理，必要时把后续同步工作转交给其他线程或异步任务
 
 当前实现采用纯错误码模型，不依赖 C++ 异常。所有业务回调（`onInvoke`、`onClientConnected`、`onClientDisconnected` 等）均不应抛出异常。worker 任务捕获到异常时返回错误码而不是让线程终止，但业务仍应避免抛异常。

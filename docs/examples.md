@@ -228,7 +228,7 @@ public:
         ready.result.request_id = request.request_id;
         ready.result.client_tag = request.client_tag;
         ...
-        BroadcastAsyncResultReady(ready);
+        PublishAsyncResultReady(ready);
 
         common::StatusResponse ack;
         ack.code = 0;
@@ -300,8 +300,16 @@ std::vector<int32_t> ids_out = proxy.EchoIdArray(ids).value();
 
 demo::SensorArrayBundle bundle_out = proxy.EchoBundle(bundle).value();
 
-proxy.SubscribeSensorUpdate([](const demo::SensorUpdate& msg) { ... });
-proxy.SubscribeAsyncResultReady([](const demo::AsyncResultReady& msg) { ... });
+proxy.SubscribeSensorUpdate([](const demo::SensorUpdateUpdate& update) {
+    if (update.reset || update.snapshot_end || update.removed) return;
+    const demo::SensorUpdate& msg = update.value;
+    ...
+});
+proxy.SubscribeAsyncResultReady([](const demo::AsyncResultReadyUpdate& update) {
+    if (update.reset || update.snapshot_end || update.removed) return;
+    const demo::AsyncResultReady& msg = update.value;
+    ...
+});
 
 demo::AsyncRequest req;
 req.request_id = 42;
@@ -361,7 +369,7 @@ omni_impl demo_SensorService_impl_request_latest_data_async(
     void* user_data) {
     omni_runtime_t* runtime = (omni_runtime_t*)user_data;
     ...
-    demo_SensorService_broadcast_async_result_ready(runtime, &ready);
+    demo_SensorService_publish_async_result_ready(runtime, &ready);
     ...
 }
 
@@ -373,7 +381,7 @@ omni_service_t* svc = demo_SensorService_stub_create(runtime);
 与 C++ 版本的关键区别：
 - 继承 Stub 基类 → 直接实现生成的 `demo_SensorService_impl_xxx(...)` 接口
 - `demo_SensorService_stub_create(user_data)` 会自动绑定这些实现，不需要手动维护回调表
-- `service.BroadcastSensorUpdate(msg)` → `demo_SensorService_broadcast_sensor_update(runtime, &msg)`
+- `service.PublishSensorUpdate(msg)` → `demo_SensorService_publish_sensor_update(runtime, &msg)`
 - `std::string` → `char*`（NUL 结尾）；`bytes` 才是 `uint8_t* + _len`
 - 结构体需要 `_init()` / `_destroy()` 管理生命周期
 - 内存申请/释放的完整规则（谁分配、谁释放、借用有效期、常见错误）见 [内存使用说明](memory-guide.md)
@@ -1147,7 +1155,9 @@ int main() {
     printf("Response: code=%d message=%s\n", resp.code, resp.message.c_str());
 
     // 订阅广播
-    proxy.SubscribeStatusUpdate([](const myapp::StatusUpdate& msg) {
+    proxy.SubscribeStatusUpdate([](const myapp::StatusUpdateUpdate& update) {
+        if (update.reset || update.snapshot_end || update.removed) return;
+        const myapp::StatusUpdate& msg = update.value;
         printf("[Broadcast] id=%d status=%s\n", msg.id, msg.status.c_str());
     });
 
@@ -1305,8 +1315,10 @@ static void signal_handler(int sig) {
     g_running = 0;
 }
 
-static void on_status_update(const myapp_StatusUpdate* msg, void* user_data) {
+static void on_status_update(const myapp_StatusUpdateUpdate* update, void* user_data) {
     (void)user_data;
+    if (update->flags & (OMNI_TOPIC_FLAG_RESET | OMNI_TOPIC_FLAG_SNAPSHOT_END | OMNI_TOPIC_FLAG_REMOVED)) return;
+    const myapp_StatusUpdate* msg = &update->value;
     printf("[Broadcast] id=%d status=%s\n", msg->id, msg->status);
 }
 
@@ -1427,8 +1439,8 @@ ${CC:-gcc} -std=c99 -I$OMNIBINDER_DIR/include \
 | 实现服务 | 继承 `XxxStub`，重写虚函数 | 实现生成的 `xxx_impl_*` 接口，并调用 `xxx_stub_create(user_data)` |
 | 调用服务 | `XxxProxy proxy(runtime)` | `xxx_proxy proxy; xxx_proxy_init(&proxy, runtime)` |
 | RPC 调用 | `Return r = proxy.Method(req)` | `xxx_proxy_method(&proxy, &req, &resp)` |
-| 广播 | `stub.BroadcastTopic(msg)` | `xxx_broadcast_topic(runtime, &msg)` |
-| 订阅 | `proxy.SubscribeTopic(lambda)` | `xxx_proxy_subscribe_topic(&proxy, callback, ud)` |
+| 发布 | `stub.PublishTopic(msg)` / 带 key 时 `(key, msg)` | `xxx_publish_topic(runtime[, key], &msg)` |
+| 订阅 | `proxy.SubscribeTopic(lambda)`（回调收 `TopicUpdate`） | `xxx_proxy_subscribe_topic(&proxy, callback, ud)` |
 | 服务状态通知 | `proxy.OnServiceDied(lambda)` | `xxx_proxy_on_service_died(&proxy, callback, ud)` |
 | string | `std::string` | `char*`（NUL 结尾），手动 `omni_malloc()` / `omni_free()`（详见[内存使用说明](memory-guide.md)） |
 | 结构体生命周期 | 自动（RAII） | 手动 `_init()` / `_destroy()` |

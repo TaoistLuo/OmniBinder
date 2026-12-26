@@ -331,7 +331,7 @@ one-way 调用发送 `MSG_INVOKE_ONEWAY`，服务端执行后不返回 reply。
 topic 的发布者 / 订阅者关系由 `ServiceManager` 维护：
 
 - 发布者通过 `publishTopic()` 声明发布
-- 订阅者通过 `subscribeTopic()` 注册订阅
+- 订阅者通过 `subscribeTopicKey()` 注册带 keyed update/callback 的订阅
 - 相关本地状态均在收到 SM reply 成功后再更新
 
 ### 8.2 数据路径

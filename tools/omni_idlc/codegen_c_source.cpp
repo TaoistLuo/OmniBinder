@@ -5,6 +5,13 @@
 
 namespace omnic {
 
+static const TopicDef* findTopicDef(const AstFile& ast, const std::string& name) {
+    for (size_t i = 0; i < ast.topics.size(); ++i) {
+        if (ast.topics[i].name == name) return &ast.topics[i];
+    }
+    return NULL;
+}
+
 /* @brief 获取自定义类型的 C 函数名前缀
  * @param[in] type 类型引用
  * @param[in] pkg 包名
@@ -1071,21 +1078,40 @@ void CCodeGen::genServiceStubSource(const ServiceDef& svc, const AstFile& ast, s
     os << "    omni_free(stub_data);\n";
     os << "}\n\n";
 
-    // 广播辅助函数
+    // Topic 发布/删除辅助函数
     for (size_t i = 0; i < svc.publishes.size(); ++i) {
         const std::string& topic = svc.publishes[i];
         std::string topic_type = pkg_ + "_" + topic;
-        std::string fn_name = prefix + "_broadcast_" + cToSnakeCase(topic);
-        uint32_t tid = fnv1a_hash(topic);
+        const TopicDef* t = findTopicDef(ast, topic);
+        const bool keyed = t && t->key_type != TYPE_VOID;
+        std::string snake = cToSnakeCase(topic);
+        std::string key_decl = keyed
+            ? std::string(t->key_type == TYPE_UINT64 ? "uint64_t " : "uint32_t ") + "_omni_key"
+            : std::string();
+        std::string key_arg = keyed ? (", " + key_decl) : std::string();
+        std::string key_value = keyed
+            ? std::string("(uint64_t)_omni_key") : std::string("0u");
 
-        os << "void " << fn_name << "(omni_runtime_t* runtime, const " << topic_type << "* msg) {\n";
-        os << "    omni_buffer_t* buf = omni_buffer_create();\n";
-        os << "    if (!" << topic_type << "_serialize(msg, buf)) {\n";
-        os << "        omni_buffer_destroy(buf);\n";
-        os << "        return;\n";
+        os << "int " << prefix << "_publish_" << snake
+           << "(omni_runtime_t* _omni_runtime" << key_arg << ", const " << topic_type << "* _omni_value) {\n";
+        os << "    if (!_omni_runtime || !_omni_value) return OMNI_ERR_INVALID_PARAM;\n";
+        os << "    omni_buffer_t* _omni_buf = omni_buffer_create();\n";
+        os << "    if (!_omni_buf) return OMNI_ERR_OUT_OF_MEMORY;\n";
+        os << "    if (!" << topic_type << "_serialize(_omni_value, _omni_buf)) {\n";
+        os << "        omni_buffer_destroy(_omni_buf);\n";
+        os << "        return OMNI_ERR_SERIALIZE;\n";
         os << "    }\n";
-        os << "    omni_runtime_broadcast(runtime, 0x" << std::hex << tid << std::dec << "u, buf);\n";
-        os << "    omni_buffer_destroy(buf);\n";
+        os << "    int _omni_ret = omni_runtime_publish_topic_key(_omni_runtime, \"" << topic
+           << "\", " << pkg_ << "_" << topic << "_TOPIC_IDL_HASH, " << key_value
+           << ", _omni_buf);\n";
+        os << "    omni_buffer_destroy(_omni_buf);\n";
+        os << "    return _omni_ret;\n";
+        os << "}\n\n";
+
+        os << "int " << prefix << "_remove_" << snake
+           << "(omni_runtime_t* _omni_runtime" << key_arg << ") {\n";
+        os << "    return omni_runtime_remove_topic_key(_omni_runtime, \"" << topic
+           << "\", " << key_value << ");\n";
         os << "}\n\n";
     }
 }
@@ -1115,6 +1141,7 @@ static void emitProxyLifecycleSource(std::ostream& os, const ServiceDef& svc,
     os << "    p->death_user_data = NULL;\n";
     os << "    p->watch_id = 0;\n";
     os << "    memset(p->_sub_ctxs, 0, sizeof(p->_sub_ctxs));\n";
+    os << "    memset(p->_sub_destroy, 0, sizeof(p->_sub_destroy));\n";
     os << "    memset(p->_sub_topics, 0, sizeof(p->_sub_topics));\n";
     os << "    p->_sub_ctx_count = 0;\n";
     os << "    p->instance_bound = 0;\n";
@@ -1391,58 +1418,215 @@ static void emitProxyMethodSource(std::ostream& os, const ServiceDef& svc, const
     os << "}\n\n";
 }
 
-static void emitProxySubscribeSource(std::ostream& os, const std::string& topic,
-                                     const std::string& prefix, const std::string& pkg) {
+static void emitProxySubscribeSource(std::ostream& os, const AstFile& ast,
+                                     const std::string& topic,
+                                     const std::string& prefix, const std::string& pkg,
+                                     const std::string& service_name) {
+    const TopicDef* t = findTopicDef(ast, topic);
+    const bool keyed = t && t->key_type != TYPE_VOID;
     std::string topic_type = pkg + "_" + topic;
+    std::string update_type = topic_type + "Update";
     std::string topic_snake = cToSnakeCase(topic);
+    std::string base = prefix + "_" + topic_snake;
     std::string fn_name = prefix + "_proxy_subscribe_" + topic_snake;
+    std::string unsub_name = prefix + "_proxy_unsubscribe_" + topic_snake;
+    std::string key_c_type = t && t->key_type == TYPE_UINT64 ? "uint64_t" : "uint32_t";
 
-    // 需要一个小的包装结构体，把类型化回调传入通用 topic 回调
-    os << "typedef struct " << prefix << "_" << topic_snake << "_sub_ctx {\n";
-    os << "    void (*callback)(const " << topic_type << "* msg, void* user_data);\n";
+    os << "typedef struct " << base << "_seen {\n";
+    os << "    char* publisher_service;\n";
+    os << "    char* instance_id;\n";
+    os << "    uint64_t key;\n";
+    os << "    uint64_t version;\n";
+    os << "} " << base << "_seen;\n\n";
+    os << "typedef struct " << base << "_sub_ctx {\n";
+    os << "    void (*callback)(const " << update_type << "* update, void* user_data);\n";
     os << "    void* user_data;\n";
-    os << "} " << prefix << "_" << topic_snake << "_sub_ctx;\n\n";
+    os << "    " << base << "_seen* seen;\n";
+    os << "    size_t seen_count;\n";
+    os << "    size_t seen_capacity;\n";
+    os << "} " << base << "_sub_ctx;\n\n";
 
-    os << "static void " << prefix << "_" << topic_snake << "_topic_cb(\n";
-    os << "    uint32_t topic_id, const omni_buffer_t* data, void* user_data)\n";
+    os << "static char* " << base << "_dup_str(const char* s) {\n";
+    os << "    size_t n;\n";
+    os << "    char* copy;\n";
+    os << "    if (!s) s = \"\";\n";
+    os << "    n = strlen(s) + 1;\n";
+    os << "    copy = (char*)omni_malloc(n);\n";
+    os << "    if (copy) memcpy(copy, s, n);\n";
+    os << "    return copy;\n";
+    os << "}\n\n";
+    os << "static " << base << "_seen* " << base << "_find_seen(\n";
+    os << "    " << base << "_sub_ctx* ctx, const char* publisher_service,\n";
+    os << "    const char* instance_id, uint64_t key) {\n";
+    os << "    for (size_t i = 0; i < ctx->seen_count; ++i) {\n";
+    os << "        if (ctx->seen[i].key == key\n";
+    os << "            && strcmp(ctx->seen[i].publisher_service, publisher_service) == 0\n";
+    os << "            && strcmp(ctx->seen[i].instance_id, instance_id) == 0) {\n";
+    os << "            return &ctx->seen[i];\n";
+    os << "        }\n";
+    os << "    }\n";
+    os << "    return NULL;\n";
+    os << "}\n\n";
+    os << "static void " << base << "_put_seen(\n";
+    os << "    " << base << "_sub_ctx* ctx, const char* publisher_service,\n";
+    os << "    const char* instance_id, uint64_t key, uint64_t version) {\n";
+    os << "    " << base << "_seen* entry;\n";
+    os << "    " << base << "_seen* found = " << base << "_find_seen(\n";
+    os << "        ctx, publisher_service, instance_id, key);\n";
+    os << "    if (found) { found->version = version; return; }\n";
+    os << "    if (ctx->seen_count == ctx->seen_capacity) {\n";
+    os << "        size_t next = ctx->seen_capacity == 0 ? 8 : ctx->seen_capacity * 2;\n";
+    os << "        " << base << "_seen* grown = (" << base << "_seen*)omni_malloc(\n";
+    os << "            next * sizeof(" << base << "_seen));\n";
+    os << "        if (!grown) return;\n";
+    os << "        if (ctx->seen_count > 0) {\n";
+    os << "            memcpy(grown, ctx->seen, ctx->seen_count * sizeof(" << base << "_seen));\n";
+    os << "        }\n";
+    os << "        if (ctx->seen) omni_free(ctx->seen);\n";
+    os << "        ctx->seen = grown;\n";
+    os << "        ctx->seen_capacity = next;\n";
+    os << "    }\n";
+    os << "    entry = &ctx->seen[ctx->seen_count];\n";
+    os << "    entry->publisher_service = " << base << "_dup_str(publisher_service);\n";
+    os << "    entry->instance_id = " << base << "_dup_str(instance_id);\n";
+    os << "    if (!entry->publisher_service || !entry->instance_id) {\n";
+    os << "        if (entry->publisher_service) omni_free(entry->publisher_service);\n";
+    os << "        if (entry->instance_id) omni_free(entry->instance_id);\n";
+    os << "        return;\n";
+    os << "    }\n";
+    os << "    entry->key = key;\n";
+    os << "    entry->version = version;\n";
+    os << "    ctx->seen_count++;\n";
+    os << "}\n\n";
+    os << "static void " << base << "_clear_seen_source(\n";
+    os << "    " << base << "_sub_ctx* ctx, const char* publisher_service,\n";
+    os << "    const char* instance_id) {\n";
+    os << "    size_t i = 0;\n";
+    os << "    while (i < ctx->seen_count) {\n";
+    os << "        " << base << "_seen* entry = &ctx->seen[i];\n";
+    os << "        if (strcmp(entry->publisher_service, publisher_service) == 0\n";
+    os << "            && strcmp(entry->instance_id, instance_id) == 0) {\n";
+    os << "            omni_free(entry->publisher_service);\n";
+    os << "            omni_free(entry->instance_id);\n";
+    os << "            ctx->seen[i] = ctx->seen[ctx->seen_count - 1];\n";
+    os << "            ctx->seen_count--;\n";
+    os << "        } else {\n";
+    os << "            ++i;\n";
+    os << "        }\n";
+    os << "    }\n";
+    os << "}\n\n";
+    os << "static void " << base << "_destroy_ctx(void* ptr) {\n";
+    os << "    " << base << "_sub_ctx* ctx = (" << base << "_sub_ctx*)ptr;\n";
+    os << "    if (!ctx) return;\n";
+    os << "    if (ctx->seen) {\n";
+    os << "        for (size_t i = 0; i < ctx->seen_count; ++i) {\n";
+    os << "            omni_free(ctx->seen[i].publisher_service);\n";
+    os << "            omni_free(ctx->seen[i].instance_id);\n";
+    os << "        }\n";
+    os << "        omni_free(ctx->seen);\n";
+    os << "    }\n";
+    os << "    omni_free(ctx);\n";
+    os << "}\n\n";
+
+    os << "static void " << base << "_topic_cb(\n";
+    os << "    uint32_t topic_id, const char* publisher_service,\n";
+    os << "    const char* host_id, const char* instance_id,\n";
+    os << "    uint64_t epoch, uint64_t key, uint64_t version, int flags,\n";
+    os << "    const omni_buffer_t* value, void* user_data)\n";
     os << "{\n";
-    os << "    (void)topic_id;\n";
-    os << "    " << prefix << "_" << topic_snake << "_sub_ctx* ctx =\n";
-    os << "        (" << prefix << "_" << topic_snake << "_sub_ctx*)user_data;\n";
-    os << "    " << topic_type << " msg;\n";
-    os << "    " << topic_type << "_init(&msg);\n";
-    os << "    omni_buffer_t* buf = omni_buffer_create_from(omni_buffer_data(data), omni_buffer_size(data));\n";
-    os << "    if (!" << topic_type << "_deserialize(&msg, buf)) {\n";
-    os << "        omni_buffer_destroy(buf);\n";
-    os << "        " << topic_type << "_destroy(&msg);\n";
+    os << "    (void)topic_id; (void)host_id; (void)epoch;\n";
+    os << "    " << base << "_sub_ctx* ctx = (" << base << "_sub_ctx*)user_data;\n";
+    os << "    if (!ctx) return;\n";
+    os << "    " << update_type << " update;\n";
+    os << "    memset(&update, 0, sizeof(update));\n";
+    os << "    " << topic_type << "_init(&update.value);\n";
+    os << "    update.publisher_service = publisher_service ? publisher_service : \"\";\n";
+    os << "    update.instance_id = instance_id ? instance_id : \"\";\n";
+    os << "    update.version = version;\n";
+    os << "    update.flags = (uint8_t)flags;\n";
+    if (keyed) {
+        os << "    update." << t->key_name << " = (" << key_c_type << ")key;\n";
+    }
+    os << "    if (flags & OMNI_TOPIC_FLAG_RESET) {\n";
+    os << "        " << base << "_clear_seen_source(ctx, update.publisher_service, update.instance_id);\n";
+    os << "        if (ctx->callback) ctx->callback(&update, ctx->user_data);\n";
+    os << "        " << topic_type << "_destroy(&update.value);\n";
+    os << "        return;\n";
+    os << "    }\n";
+    os << "    if (flags & OMNI_TOPIC_FLAG_SNAPSHOT_END) {\n";
+    os << "        if (ctx->callback) ctx->callback(&update, ctx->user_data);\n";
+    os << "        " << topic_type << "_destroy(&update.value);\n";
+    os << "        return;\n";
+    os << "    }\n";
+    os << "    " << base << "_seen* found = " << base << "_find_seen(\n";
+    os << "        ctx, update.publisher_service, update.instance_id, key);\n";
+    os << "    if (found && version <= found->version) return;\n";
+    os << "    if (flags & OMNI_TOPIC_FLAG_REMOVED) {\n";
+    os << "        " << base << "_put_seen(ctx, update.publisher_service,\n";
+    os << "            update.instance_id, key, version);\n";
+    os << "        if (ctx->callback) ctx->callback(&update, ctx->user_data);\n";
+    os << "        " << topic_type << "_destroy(&update.value);\n";
+    os << "        return;\n";
+    os << "    }\n";
+    os << "    omni_buffer_t* buf = value ? omni_buffer_create_from(omni_buffer_data(value), omni_buffer_size(value)) : NULL;\n";
+    os << "    if (!buf || !" << topic_type << "_deserialize(&update.value, buf)) {\n";
+    os << "        if (buf) omni_buffer_destroy(buf);\n";
+    os << "        " << topic_type << "_destroy(&update.value);\n";
     os << "        return;\n";
     os << "    }\n";
     os << "    omni_buffer_destroy(buf);\n";
-    os << "    if (ctx->callback) ctx->callback(&msg, ctx->user_data);\n";
-    os << "    " << topic_type << "_destroy(&msg);\n";
+    os << "    " << base << "_put_seen(ctx, update.publisher_service,\n";
+    os << "        update.instance_id, key, version);\n";
+    os << "    if (ctx->callback) ctx->callback(&update, ctx->user_data);\n";
+    os << "    " << topic_type << "_destroy(&update.value);\n";
     os << "}\n\n";
 
-    os << "int  " << fn_name << "(" << prefix << "_proxy* p,\n";
-    os << "    omni_topic_callback_mode_t mode,\n";
-    os << "    void (*callback)(const " << topic_type << "* msg, void* user_data), void* user_data)\n";
+    os << "int " << fn_name << "(" << prefix << "_proxy* p,\n";
+    os << "    " << topic_type << "_update_cb callback, void* user_data)\n";
     os << "{\n";
-    os << "    if (p->_sub_ctx_count >= " << prefix << "_PROXY_MAX_SUBSCRIPTIONS || !p->runtime) return -1;\n";
+    os << "    if (!p || !p->runtime || !callback) return -1;\n";
+    os << "    if (p->_sub_ctx_count >= " << prefix << "_PROXY_MAX_SUBSCRIPTIONS) return -1;\n";
+    os << "    for (int i = 0; i < p->_sub_ctx_count; ++i) {\n";
+    os << "        if (p->_sub_topics[i] && strcmp(p->_sub_topics[i], \"" << topic << "\") == 0) return -1;\n";
+    os << "    }\n";
     os << "    if (" << prefix << "_proxy_ensure_connected(p) != 0) return -1;\n";
-    os << "    " << prefix << "_" << topic_snake << "_sub_ctx* ctx =\n";
-    os << "        (" << prefix << "_" << topic_snake << "_sub_ctx*)omni_malloc(\n";
-    os << "            sizeof(" << prefix << "_" << topic_snake << "_sub_ctx));\n";
+    os << "    " << base << "_sub_ctx* ctx = (" << base << "_sub_ctx*)omni_malloc(sizeof(" << base << "_sub_ctx));\n";
     os << "    if (!ctx) return -1;\n";
+    os << "    memset(ctx, 0, sizeof(" << base << "_sub_ctx));\n";
     os << "    ctx->callback = callback;\n";
     os << "    ctx->user_data = user_data;\n";
-    os << "    if (omni_runtime_subscribe_topic(p->runtime, \"" << topic << "\", "
-       << pkg << "_" << topic << "_TOPIC_IDL_HASH, mode,\n";
-    os << "        " << prefix << "_" << topic_snake << "_topic_cb, ctx) != 0) {\n";
-    os << "        omni_free(ctx);\n";
+    os << "    if (omni_runtime_subscribe_topic_key_for_service(p->runtime, \"" << service_name
+       << "\", \"" << topic << "\", " << pkg << "_" << topic << "_TOPIC_IDL_HASH,\n";
+    os << "        " << base << "_topic_cb, ctx) != 0) {\n";
+    os << "        " << base << "_destroy_ctx(ctx);\n";
     os << "        return -1;\n";
     os << "    }\n";
     os << "    p->_sub_ctxs[p->_sub_ctx_count] = ctx;\n";
+    os << "    p->_sub_destroy[p->_sub_ctx_count] = " << base << "_destroy_ctx;\n";
     os << "    p->_sub_topics[p->_sub_ctx_count] = \"" << topic << "\";\n";
     os << "    p->_sub_ctx_count++;\n";
+    os << "    return 0;\n";
+    os << "}\n\n";
+
+    os << "int " << unsub_name << "(" << prefix << "_proxy* p)\n";
+    os << "{\n";
+    os << "    if (!p || !p->runtime) return -1;\n";
+    os << "    for (int i = 0; i < p->_sub_ctx_count; ++i) {\n";
+    os << "        if (!p->_sub_topics[i] || strcmp(p->_sub_topics[i], \"" << topic << "\") != 0) continue;\n";
+    os << "        omni_runtime_unsubscribe_topic_key_for_service(p->runtime, \"" << service_name
+       << "\", \"" << topic << "\");\n";
+    os << "        if (p->_sub_destroy[i]) p->_sub_destroy[i](p->_sub_ctxs[i]);\n";
+    os << "        for (int j = i + 1; j < p->_sub_ctx_count; ++j) {\n";
+    os << "            p->_sub_ctxs[j - 1] = p->_sub_ctxs[j];\n";
+    os << "            p->_sub_destroy[j - 1] = p->_sub_destroy[j];\n";
+    os << "            p->_sub_topics[j - 1] = p->_sub_topics[j];\n";
+    os << "        }\n";
+    os << "        p->_sub_ctx_count--;\n";
+    os << "        p->_sub_ctxs[p->_sub_ctx_count] = NULL;\n";
+    os << "        p->_sub_destroy[p->_sub_ctx_count] = NULL;\n";
+    os << "        p->_sub_topics[p->_sub_ctx_count] = NULL;\n";
+    os << "        return 0;\n";
+    os << "    }\n";
     os << "    return 0;\n";
     os << "}\n\n";
 }
@@ -1458,7 +1642,7 @@ void CCodeGen::genServiceProxySource(const ServiceDef& svc, const AstFile& ast, 
     }
 
     for (size_t i = 0; i < svc.publishes.size(); ++i) {
-        emitProxySubscribeSource(os, svc.publishes[i], prefix, pkg_);
+        emitProxySubscribeSource(os, ast, svc.publishes[i], prefix, pkg_, svc.name);
     }
 
     os << "void " << prefix << "_proxy_on_service_died(" << prefix << "_proxy* p,\n";
@@ -1477,9 +1661,11 @@ void CCodeGen::genServiceProxySource(const ServiceDef& svc, const AstFile& ast, 
     os << "    " << prefix << "_proxy_disconnect(p);\n";
     os << "    for (int i = 0; i < p->_sub_ctx_count; ++i) {\n";
     os << "        if (p->runtime && p->_sub_topics[i]) {\n";
-    os << "            omni_runtime_unsubscribe_topic(p->runtime, p->_sub_topics[i]);\n";
+    os << "            omni_runtime_unsubscribe_topic_key_for_service(p->runtime, \"" << svc.name
+       << "\", p->_sub_topics[i]);\n";
     os << "        }\n";
-    os << "        omni_free(p->_sub_ctxs[i]);\n";
+    os << "        if (p->_sub_destroy[i]) p->_sub_destroy[i](p->_sub_ctxs[i]);\n";
+    os << "        else omni_free(p->_sub_ctxs[i]);\n";
     os << "    }\n";
     os << "    p->_sub_ctx_count = 0;\n";
     os << "    p->runtime = NULL;\n";

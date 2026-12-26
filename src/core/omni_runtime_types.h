@@ -217,8 +217,15 @@ struct HeartbeatState {
 
 /*
  * @brief  本地发布 topic 的最新快照与周期发送状态
- * @note   仅 owner 线程访问；latest_payload 为应用层编码后的完整状态快照。
+ * @note   仅 owner 线程访问；同一 topic 的所有 key 共用一套版本/帧序列与周期 timer。
  */
+struct TopicKeyValue {
+    Buffer      value;
+    uint64_t    version;
+
+    TopicKeyValue() : version(0) {}
+};
+
 struct TopicPublishState {
     std::string topic_name;
     std::string owner_service;
@@ -226,14 +233,14 @@ struct TopicPublishState {
     uint32_t    idl_hash;
     uint32_t    period_ms;
     uint64_t    epoch;          // 发布激活代际，重新激活/重启后变化
-    uint64_t    seq;            // 样本版本号，仅应用更新样本时递增
-    Buffer      latest_payload;
-    bool        has_payload;
-    uint32_t    timer_id;       // 单次周期刷新定时器 id；0 表示未调度
+    uint64_t    seq;            // 帧序列号；每发送一帧递增
+    uint64_t    version_seq;    // 全局单调版本计数器；每 key 的 version 取自此序列
+    uint32_t    timer_id;       // 重复周期 timer id；0 表示未调度
+    std::map<uint64_t, TopicKeyValue> values;
 
     TopicPublishState()
         : topic_id(0), idl_hash(0), period_ms(0), epoch(0), seq(0)
-        , has_payload(false), timer_id(0) {}
+        , version_seq(0), timer_id(0) {}
 };
 
 /*

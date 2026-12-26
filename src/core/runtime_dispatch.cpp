@@ -341,6 +341,14 @@ void OmniRuntime::Impl::handleServiceClientMessage(const std::string& name, int 
         }
         OMNI_LOG_INFO(LOG_TAG, "Broadcast subscriber client[%d] added for topic %s (id=0x%08x)",
                       client_id, topic_name.c_str(), topic_id);
+        // 新绑定订阅者需要收到 reset + 每个 key 的当前快照 + snapshot_end。
+        // 所有 topic 都走同一路径（无 key topic 也使用 key=0）；发送失败不回滚订阅关系。
+        int snapshot_ret = sendTopicSnapshot(entry, name, client_id, is_shm, topic_id);
+        if (snapshot_ret != 0) {
+            OMNI_LOG_WARN(LOG_TAG,
+                          "topic_snapshot_failed service=%s client[%d] topic=%s err=%d",
+                          name.c_str(), client_id, topic_name.c_str(), snapshot_ret);
+        }
         break;
     }
     case MessageType::MSG_BROADCAST: {
@@ -372,10 +380,21 @@ bool OmniRuntime::Impl::dispatchBroadcastMessage(const Message& msg,
     if (!decodeBroadcastPayload(msg, topic_id, epoch, seq, data)) {
         return false;
     }
+    TopicKeyedUpdate update;
+    Buffer value;
+    if (!decodeTopicEnvelope(data, update, value)) {
+        return false;
+    }
+    if (update.epoch != epoch) {
+        return false;
+    }
+    update.topic_id = topic_id;
+    update.publisher_service = publisher_service;
+    update.host_id = host_id;
+    update.instance_id = instance_id;
     emitDiagEvent(DIAG_EVENT_BROADCAST, msg);
-    // 空发布者身份（防御路径）退化为空选择器：匹配任意发布者，与旧全量分发等价
-    topic_runtime_.dispatchFrom(publisher_service, host_id, instance_id, topic_id,
-                                epoch, seq, data);
+    // 空发布者身份（防御路径）退化为空选择器：匹配任意发布者。
+    topic_runtime_.dispatchFrom(publisher_service, update, seq, value);
     return true;
 }
 
@@ -949,11 +968,9 @@ void OmniRuntime::Impl::onDirectDisconnect(const std::string& service_name) {
     // 断开的发布者实例身份：仅通知匹配该来源的订阅错误回调，避免实例级订阅
     // 因无关发布者掉线收到假 ERR_CONNECTION_CLOSED
     std::string pub_service;
-    std::string pub_host_id;
     std::string pub_instance_id;
     if (rc_state && rc_state->has_info) {
         pub_service = rc_state->info.name;
-        pub_host_id = rc_state->info.host_id;
         pub_instance_id = rc_state->info.instance_id;
     }
 
@@ -964,8 +981,8 @@ void OmniRuntime::Impl::onDirectDisconnect(const std::string& service_name) {
     for (size_t i = 0; i < topics.size(); ++i) {
         OMNI_LOG_WARN(LOG_TAG, "Topic subscription '%s' lost with publisher connection %s",
                       topics[i].c_str(), service_name.c_str());
-        topic_runtime_.notifyError(fnv1a_32(topics[i]), pub_service, pub_host_id,
-                                   pub_instance_id, ErrorCode::ERR_CONNECTION_CLOSED);
+        topic_runtime_.notifyError(fnv1a_32(topics[i]), pub_service, pub_instance_id,
+                                   ErrorCode::ERR_CONNECTION_CLOSED);
     }
 }
 

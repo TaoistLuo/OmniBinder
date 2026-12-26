@@ -600,20 +600,39 @@ RPC 侧严格 IDL 校验规则（MSG_INVOKE 的 `idl_hash` 字段）：
 
 ### 4.16 广播消息（MSG_BROADCAST）
 
+`MSG_BROADCAST` 承载统一 keyed topic envelope（无 key topic 也使用，key 固定 0）：
+
 ```
-+---------+---------+---------+----------+-------------------+
-| topic_id| epoch   | seq     | data_len | data              |
-| 4 bytes | 8 bytes | 8 bytes | 4 bytes  | data_len bytes    |
-+---------+---------+---------+----------+-------------------+
++---------+---------+---------+----------+-----------------------------+
+| topic_id| epoch   | seq     | data_len | payload                     |
+| 4 bytes | 8 bytes | 8 bytes | 4 bytes  | data_len bytes              |
++---------+---------+---------+----------+-----------------------------+
 ```
 
-- `topic_id`：话题唯一标识（由 IDL 编译器生成的哈希值）。
-- `epoch`：发布者本次发布激活代际，发布激活/重启时变化；订阅端看到 epoch 变化即重置该来源的 seq 基线。
-- `seq`：最新状态样本版本号，每个发布者实例的每个 topic 独立，从 1 开始；应用调用广播更新样本时递增，周期重发同一缓存快照时保持不变。
-- `data_len`：完整状态快照 payload 的字节数。
-- `data`：完整的最新状态快照（latest-only），不是增量补丁或逐条事件。
+- `topic_id`：topic 唯一标识（`fnv1a_32(topic_name)`）
+- `epoch`：发布者本次发布激活代际，发布激活/重启时变化；订阅端看到 epoch 变化重置该来源的帧 seq 基线
+- `seq`：topic 帧序列号；每发送一帧递增，包括 reset、每个 snapshot 条目、snapshot_end 和 delta
+- `payload`：统一 topic envelope（小端）
 
-发布行为：应用调用广播时立即发送一帧；若 topic 配置了 `period_ms > 0`，随后从本次调用时刻起按周期重发缓存快照（同一 seq），并在每次应用调用时重置周期；`period_ms == 0` 仅立即发送一次。订阅端丢弃同 epoch 下旧 seq，同 seq 只回调 `EveryFrame` 订阅，`OnChange` 仅在 epoch 变化或 seq 更新时回调。
+```text
+flags:      uint8_t   // REMOVED=1, SNAPSHOT=2, RESET=4, SNAPSHOT_END=8
+epoch:      uint64_t  // 与 MSG_BROADCAST 头 epoch 一致
+key:        uint64_t  // 无 key topic 固定 0
+version:    uint64_t  // per-key 单调版本；reset/snapshot_end 为 0
+value_size: uint32_t
+value:      uint8_t[value_size]
+```
+
+- 普通 Publish：flags=0，包含一个 key 的新值，该 key 的 version 递增，立即发送。
+- Remove：flags=REMOVED，value_size=0；只对存在的 key 发送 tombstone，version 递增。
+- 初始订阅、重连和周期快照：依次发送
+  `RESET|SNAPSHOT` -> 每个当前 key 的 `SNAPSHOT`（携带该 key 原 version）-> `SNAPSHOT_END`。
+  每个帧独立递增 seq；空 key 表也发送 reset + snapshot_end。
+- `period > 0` 使用固定周期 timer 发送完整当前 key 表，不因 Publish/Remove 重置周期。
+- 订阅端按 `(publisher_service, instance_id)` 来源隔离，按 frame seq/epoch 去重帧；生成 Proxy
+  再按来源内 per-key version 忽略旧/重复 delta。reset 只清该来源基线；周期 snapshot 以
+  `snapshot=true` 重新交付当前 key 表用于丢帧修复，同 version 条目不算新的 delta。
+- latest-only：不保证每个 transient 变化都被送达，无逐条 ack/重试/历史回放；event QoS1 属后续独立阶段。
 
 ## 5. 序列化规则
 
@@ -894,7 +913,7 @@ ServiceB                    ServiceManager                   ServiceA
    |         MSG_SUBSCRIBE_BROADCAST {topic_id, topic_name}      |
    |                              |                             |
    |<-- MSG_BROADCAST ------------------------------------------|
-   |    {topic_id, data}（订阅方按来源实例身份回填 host_id/instance_id）|
+   |    {topic_id, 统一 topic envelope}（来源逻辑身份 = publisher_service + instance_id）|
 ```
 
 服务级订阅会为每个匹配的发布者实例建立独立数据面连接；实例级订阅只接受所选实例。

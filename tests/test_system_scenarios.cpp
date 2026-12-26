@@ -136,7 +136,6 @@ static const uint16_t TOPIC_INSTANCE_SM_PORT = 19921;
 static const uint32_t TOPIC_INST_IFACE_ID = fnv1a_32("TopicInstService");
 static const uint32_t TOPIC_INST_METHOD_ECHO = fnv1a_32("Echo");
 static const char* TOPIC_INST_NAME = "inst_topic";
-static const uint32_t TOPIC_INST_ID = fnv1a_32(TOPIC_INST_NAME);
 
 class TopicInstService : public Service {
 public:
@@ -227,7 +226,7 @@ static int broadcastTopicUntil(OmniRuntime& pub, OmniRuntime& sub,
     const int before = counter.load();
     (void)sub;
     for (int i = 0; i < iterations && (counter.load() - before) < want_more; ++i) {
-        pub.broadcast(TOPIC_INST_ID, data);
+        pub.publishTopicKey(TOPIC_INST_NAME, 0x1234u, 0, data);
         platform::sleepMs(10);
     }
     return counter.load() - before;
@@ -281,18 +280,17 @@ TEST_F(TopicInstanceScenario, ServiceLevelReceivesAllInstancesAndSource) {
     std::atomic<int> count_a(0);
     std::atomic<int> count_b(0);
     std::atomic<bool> source_ok(true);
-    int ret = sub.subscribeTopic(
+    int ret = sub.subscribeTopicKey(
         TopicSubscriptionSelector::service("TopicInstService"), TOPIC_INST_NAME, 0,
-        TopicCallbackMode::EveryFrame,
         [&count_a, &count_b, &source_ok, &h1, &h2](
-            const std::string& host_id, const std::string& instance_id,
-            uint32_t, const Buffer&) {
-            if (instance_id == "dev-a") {
+            const TopicKeyedUpdate& update, const Buffer&) {
+            if (update.reset || update.snapshot || update.snapshot_end || update.removed) return;
+            if (update.instance_id == "dev-a") {
                 count_a++;
-                if (host_id != h1) source_ok = false;
-            } else if (instance_id == "dev-b") {
+                if (update.host_id != h1) source_ok = false;
+            } else if (update.instance_id == "dev-b") {
                 count_b++;
-                if (host_id != h2) source_ok = false;
+                if (update.host_id != h2) source_ok = false;
             } else {
                 source_ok = false;
             }
@@ -330,12 +328,12 @@ TEST_F(TopicInstanceScenario, InstanceLevelReceivesOnlySelectedInstance) {
 
     std::atomic<int> count_a(0);
     std::atomic<int> count_b(0);
-    int ret = sub.subscribeTopic(
+    int ret = sub.subscribeTopicKey(
         TopicSubscriptionSelector::instance("TopicInstService", "dev-a"),
-        TOPIC_INST_NAME, 0, TopicCallbackMode::EveryFrame,
-        [&count_a, &count_b](const std::string&, const std::string& instance_id,
-                             uint32_t, const Buffer&) {
-            if (instance_id == "dev-a") {
+        TOPIC_INST_NAME, 0,
+        [&count_a, &count_b](const TopicKeyedUpdate& update, const Buffer&) {
+            if (update.reset || update.snapshot || update.snapshot_end || update.removed) return;
+            if (update.instance_id == "dev-a") {
                 count_a++;
             } else {
                 count_b++;
@@ -373,12 +371,11 @@ TEST_F(TopicInstanceScenario, DifferentServicesWithSameTopicDoNotCollide) {
 
     std::atomic<int> count_x(0);
     std::atomic<int> count_y(0);
-    int ret = sub.subscribeTopic(
+    int ret = sub.subscribeTopicKey(
         TopicSubscriptionSelector::service("TopicInstSvcX"), TOPIC_INST_NAME, 0,
-        TopicCallbackMode::EveryFrame,
-        [&count_x, &count_y](const std::string&, const std::string& instance_id,
-                             uint32_t, const Buffer&) {
-            if (instance_id == "x") {
+        [&count_x, &count_y](const TopicKeyedUpdate& update, const Buffer&) {
+            if (update.reset || update.snapshot || update.snapshot_end || update.removed) return;
+            if (update.instance_id == "x") {
                 count_x++;
             } else {
                 count_y++;
@@ -410,8 +407,11 @@ TEST_F(TopicInstanceScenario, SubscriptionWithoutPublisherSelectorMatchesAnyPubl
     ASSERT_TRUE(waitReady(sub));
 
     std::atomic<int> received(0);
-    int ret = sub.subscribeTopic(TOPIC_INST_NAME, TopicCallbackMode::EveryFrame,
-        [&received](uint32_t, const Buffer&) { received++; }, nullptr);
+    int ret = sub.subscribeTopicKey(TOPIC_INST_NAME, 0,
+        [&received](const TopicKeyedUpdate& update, const Buffer&) {
+            if (update.reset || update.snapshot || update.snapshot_end || update.removed) return;
+            received++;
+        }, nullptr);
     ASSERT_EQ(ret, 0);
 
     broadcastTopicUntil(p.runtime, sub, received, 42, 1);
@@ -438,7 +438,6 @@ static const uint32_t SCEN_IFACE_ID    = fnv1a_32("SysScenarioSvc");
 static const uint32_t SCEN_METHOD_ECHO = fnv1a_32("EchoInstance");
 static const char*    SCEN_SERVICE_NAME = "SysScenarioSvc";
 static const char*    SCEN_TOPIC_NAME   = "SysScenarioUpdate";
-static const uint32_t SCEN_TOPIC_ID     = fnv1a_32(SCEN_TOPIC_NAME);
 
 static const char* g_scenario_program_path = NULL;
 
@@ -638,18 +637,17 @@ TEST_F(SystemScenarioTest, SingleBoardTwoInstancesDistinctShmAndTopicSources) {
     std::atomic<bool> source_ok(true);
     const std::string host_a = a.host_id;
     const std::string host_b = b.host_id;
-    int sub_ret = rt.subscribeTopic(
+    int sub_ret = rt.subscribeTopicKey(
         TopicSubscriptionSelector::service(SCEN_SERVICE_NAME), SCEN_TOPIC_NAME, 0,
-        TopicCallbackMode::EveryFrame,
         [&seen_a, &seen_b, &source_ok, &host_a, &host_b](
-            const std::string& host_id, const std::string& instance_id,
-            uint32_t, const Buffer&) {
-            if (instance_id == "ttyUSB0") {
+            const TopicKeyedUpdate& update, const Buffer&) {
+            if (update.reset || update.snapshot || update.snapshot_end || update.removed) return;
+            if (update.instance_id == "ttyUSB0") {
                 seen_a.fetch_add(1, std::memory_order_release);
-                if (host_id != host_a) source_ok.store(false, std::memory_order_release);
-            } else if (instance_id == "ttyUSB1") {
+                if (update.host_id != host_a) source_ok.store(false, std::memory_order_release);
+            } else if (update.instance_id == "ttyUSB1") {
                 seen_b.fetch_add(1, std::memory_order_release);
-                if (host_id != host_b) source_ok.store(false, std::memory_order_release);
+                if (update.host_id != host_b) source_ok.store(false, std::memory_order_release);
             } else {
                 source_ok.store(false, std::memory_order_release);
             }
@@ -958,7 +956,7 @@ static int runScenarioChildInstance(uint16_t port, const std::string& host_id,
     std::atomic<bool> broadcaster_stop(false);
     std::thread broadcaster([&rt, &payload, &broadcaster_stop]() {
         while (!broadcaster_stop.load()) {
-            rt.broadcast(SCEN_TOPIC_ID, payload);
+            rt.publishTopicKey(SCEN_TOPIC_NAME, 0, 0, payload);
             platform::sleepMs(20);
         }
     });

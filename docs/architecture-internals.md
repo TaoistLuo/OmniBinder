@@ -258,12 +258,13 @@ reply wait 期间只处理：
 
 ### 7.3 当前职责
 
-- 记录 topic callback（无来源 `TopicCallback` 与带来源 `TopicSourceCallback` 并存）
+- 记录 topic callback（统一 `TopicKeyedCallback`（update 携带来源 publisher_service/instance_id））
 - 维护 topic name / id 映射
 - 记录已发布 topic 及其 owner service
 - 记录 publisher 侧 TCP / SHM subscriber 集合
 - 按订阅选择器（服务级 / 实例级）过滤发布者通知，并为每个发布者实例建立独立数据面连接
-- 在本地 dispatch 广播回调：`dispatch()` 触发无来源回调，`dispatchFrom(service, host_id, instance_id, ...)` 按来源实例匹配选择器后分发
+- 在本地 dispatch keyed topic 回调：`dispatchFrom(publisher_service, update, frame_seq, value)` 按
+  `(publisher_service, instance_id)` 来源匹配选择器并分发，`host_id` 仅端点元数据
 
 ### 7.4 topic owner 语义
 
@@ -635,7 +636,7 @@ Publisher
 
 ```text
 Subscriber
-  -> OmniRuntime::subscribeTopic()（无选择器 mode 0，或 TopicSubscriptionSelector 服务级/实例级）
+  -> OmniRuntime::subscribeTopicKey()（无选择器 mode 0，或 TopicSubscriptionSelector 服务级/实例级）
   -> SmControlChannel::sendMessage(MSG_SUBSCRIBE_TOPIC)
   -> ServiceManagerApp::handleSubscribeTopic()
   -> TopicManager::addSubscriber()
@@ -663,7 +664,7 @@ Subscriber
 
 ```text
 Publisher
-  -> OmniRuntime::broadcast(topic_id, data)
+  -> publishTopicKeyInternal(...)
   -> TopicRuntime 查询 publisher 侧 subscriber 列表
   -> 对 TCP subscriber 逐个发送 MSG_BROADCAST
   -> 对 SHM subscriber service 逐个写入其响应 ring
@@ -671,8 +672,8 @@ Publisher
 Subscriber
   -> 收到 MSG_BROADCAST
   -> 按连接登记的发布者实例身份回填来源
-  -> TopicRuntime::dispatchFrom(publisher_service, host_id, instance_id, topic_id, data)
-  -> 执行本地 callback（带来源回调可获知 host_id / instance_id）
+  -> TopicRuntime::dispatchFrom(publisher_service, update, frame_seq, value)
+  -> 执行本地 callback（update 携带 publisher_service / instance_id；host_id 仅端点元数据）
 ```
 
 ## 15. examples / tools / tests 与实现的对应关系
@@ -904,16 +905,9 @@ public:
         return 0;
     }
 
-    // 话题订阅：服务级 / 服务级带来源 / 实例级
-    void SubscribeSensorUpdate(const std::function<void(const SensorUpdate&)>& cb);
-    void SubscribeSensorUpdateWithSource(
-        const std::function<void(const std::string& host_id,
-                                 const std::string& instance_id,
-                                 const SensorUpdate&)>& cb);
-    void SubscribeSensorUpdateInstance(
-        const std::string& instance_id,
-        const std::function<void(const std::string&, const std::string&,
-                                 const SensorUpdate&)>& cb);
+    // 统一 keyed topic 订阅：回调收到 SensorUpdateUpdate（含 version/flags/value）
+    void SubscribeSensorUpdate(const SensorUpdateCallback& cb);
+    void UnsubscribeSensorUpdate();
 };
 ```
 

@@ -63,7 +63,7 @@ OmniBinder 同时覆盖了**服务管理**和**服务间数据通路**两部分�
 
 - **服务注册与发现** — 中心化 ServiceManager 管理所有服务的生命周期
 - **远程方法调用 (RPC)** — 同步调用远端服务接口，支持请求/响应模式和单向调用
-- **发布/订阅广播** — latest-only 最新状态快照语义：`publishes Topic period <ms>` 配置周期（0=只发一次），应用调用时立即发送并重置周期，周期到期重发缓存快照（seq 不变）；订阅支持 `EveryFrame` / `OnChange` 两种回调模式，按发布者 epoch/seq 丢弃旧帧
+- **统一 keyed topic** — 所有 topic 都是 `map<key,{version,value}>`，无 key 时固定 key 0；IDL 可选 `keyed by uint32|uint64`。订阅收到 reset + 完整快照 + snapshot_end，更新/删除发单 key 事件；`publishes Topic period <ms>` 以固定周期发送完整当前表（保持每 key 原 version），发布更新不会重置周期 timer
 - **服务状态 watch** — 按服务名/instance_id 关注逻辑实例上线与离线（host_id 仅作部署元数据）
 - **自动连接管理** — 生成 Proxy 由 runtime `start()` 自动连接/重连；`connect()` 仅保留兼容
 - **自动重连** — 服务恢复后自动重连（可配指数退避策略）
@@ -430,7 +430,7 @@ public:
         ready.result.request_id = request.request_id;
         ready.result.client_tag = request.client_tag;
         ...
-        BroadcastAsyncResultReady(ready);
+        PublishAsyncResultReady(ready);
 
         common::StatusResponse ack;
         ack.code = 0;
@@ -455,7 +455,7 @@ int main() {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         demo::SensorUpdate msg;
         ...
-        service.BroadcastSensorUpdate(msg);
+        service.PublishSensorUpdate(msg);
     }
 
     runtime.stop();
@@ -499,11 +499,15 @@ int main() {
 
     int32_t sensor_count = unwrap(proxy.GetSensorCount());
 
-    proxy.SubscribeSensorUpdate([](const demo::SensorUpdate& msg) {
-        // 收到普通话题广播
+    proxy.SubscribeSensorUpdate([](const demo::SensorUpdateUpdate& update) {
+        if (update.reset || update.snapshot_end || update.removed) return;
+        const demo::SensorUpdate& msg = update.value;
+        // 收到该 topic 的 keyed latest-only 更新
     });
 
-    proxy.SubscribeAsyncResultReady([](const demo::AsyncResultReady& msg) {
+    proxy.SubscribeAsyncResultReady([](const demo::AsyncResultReadyUpdate& update) {
+        if (update.reset || update.snapshot_end || update.removed) return;
+        const demo::AsyncResultReady& msg = update.value;
         // 收到异步请求的结果回推
     });
 
@@ -596,6 +600,7 @@ int main() {
 | [API 参考](docs/api-reference.md) | OmniRuntime / Service / Buffer 等核心类的完整 API |
 | [内存使用说明](docs/memory-guide.md) | C / C++ 业务侧内存申请/释放规则、生命周期与常见错误 |
 | [IDL 规范](docs/idl-specification.md) | `.bidl` 接口定义语法、类型系统、代码生成规则 |
+| [Keyed Topic](docs/keyed-topic.md) | 统一 keyed latest-only 模型、快照/周期语义、C++/C 低层 API |
 | [ARM 交叉编译指南](docs/cross-compiling-arm.md) | Host/Target 分离构建、ARM 工具链、部署建议 |
 | [omni-cli 使用指南](docs/omni-tool-usage.md) | 命令行工具使用说明、JSON 格式支持 |
 | [测试说明](docs/testing-guide.md) | 测试用例用途、启动方式、推荐执行方法 |

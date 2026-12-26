@@ -1004,35 +1004,72 @@ int omni_runtime_publish_topic(omni_runtime_t* runtime, const char* topic_name,
     return runtime->runtime.publishTopic(topic_name, idl_hash, period_ms);
 }
 
-int omni_runtime_broadcast(omni_runtime_t* runtime, uint32_t topic_id,
-    const omni_buffer_t* data)
+int omni_runtime_publish_topic_key(omni_runtime_t* runtime, const char* topic_name,
+    uint32_t idl_hash, uint64_t key, const omni_buffer_t* value)
 {
-    if (!runtime || !data) return OMNI_ERR_INVALID_PARAM;
-    return runtime->runtime.broadcast(topic_id, data->buf);
+    if (!runtime || !topic_name || !value) return OMNI_ERR_INVALID_PARAM;
+    return runtime->runtime.publishTopicKey(topic_name, idl_hash, key, value->buf);
 }
 
-int omni_runtime_subscribe_topic(omni_runtime_t* runtime, const char* topic_name,
-    uint32_t expected_idl_hash, omni_topic_callback_mode_t mode,
-    omni_topic_callback_t callback, void* user_data)
+int omni_runtime_remove_topic_key(omni_runtime_t* runtime, const char* topic_name,
+    uint64_t key)
+{
+    if (!runtime || !topic_name) return OMNI_ERR_INVALID_PARAM;
+    return runtime->runtime.removeTopicKey(topic_name, key);
+}
+
+static omnibinder::TopicKeyedCallback makeCTopicKeyedCallback(
+    omni_topic_keyed_callback_t callback, void* user_data) {
+    return [callback, user_data](const omnibinder::TopicKeyedUpdate& update,
+                                 const omnibinder::Buffer& value) {
+        omni_buffer_t wrap;
+        wrap.buf = omnibinder::Buffer(value.data(), value.size());
+        int flags = 0;
+        if (update.removed) flags |= OMNI_TOPIC_FLAG_REMOVED;
+        if (update.snapshot) flags |= OMNI_TOPIC_FLAG_SNAPSHOT;
+        if (update.reset) flags |= OMNI_TOPIC_FLAG_RESET;
+        if (update.snapshot_end) flags |= OMNI_TOPIC_FLAG_SNAPSHOT_END;
+        callback(update.topic_id, update.publisher_service.c_str(),
+                 update.host_id.c_str(), update.instance_id.c_str(),
+                 update.epoch, update.key, update.version, flags, &wrap, user_data);
+    };
+}
+
+int omni_runtime_subscribe_topic_key(omni_runtime_t* runtime, const char* topic_name,
+    uint32_t expected_idl_hash, omni_topic_keyed_callback_t callback, void* user_data)
 {
     if (!runtime || !topic_name || !callback) return OMNI_ERR_INVALID_PARAM;
-    if (mode != OMNI_TOPIC_CALLBACK_EVERY_FRAME && mode != OMNI_TOPIC_CALLBACK_ON_CHANGE) {
-        return OMNI_ERR_INVALID_PARAM;
-    }
-    const omnibinder::TopicCallbackMode cpp_mode =
-        mode == OMNI_TOPIC_CALLBACK_ON_CHANGE ? omnibinder::TopicCallbackMode::OnChange
-                                              : omnibinder::TopicCallbackMode::EveryFrame;
-    return runtime->runtime.subscribeTopic(topic_name, expected_idl_hash, cpp_mode,
-        [callback, user_data](uint32_t topic_id, const omnibinder::Buffer& data) {
-            omni_buffer_t wrap;
-            wrap.buf = omnibinder::Buffer(data.data(), data.size());
-            callback(topic_id, &wrap, user_data);
-        }, nullptr);
+    return runtime->runtime.subscribeTopicKey(topic_name, expected_idl_hash,
+        makeCTopicKeyedCallback(callback, user_data), nullptr);
 }
 
-int omni_runtime_unsubscribe_topic(omni_runtime_t* runtime, const char* topic_name) {
+int omni_runtime_unsubscribe_topic_key(omni_runtime_t* runtime, const char* topic_name) {
     if (!runtime || !topic_name) return OMNI_ERR_INVALID_PARAM;
-    return runtime->runtime.unsubscribeTopic(topic_name);
+    return runtime->runtime.unsubscribeTopicKey(topic_name);
+}
+
+int omni_runtime_subscribe_topic_key_for_service(omni_runtime_t* runtime,
+    const char* publisher_service, const char* topic_name,
+    uint32_t expected_idl_hash, omni_topic_keyed_callback_t callback, void* user_data)
+{
+    if (!runtime || !publisher_service || !topic_name || !callback) {
+        return OMNI_ERR_INVALID_PARAM;
+    }
+    return runtime->runtime.subscribeTopicKey(
+        omnibinder::TopicSubscriptionSelector::service(publisher_service),
+        topic_name, expected_idl_hash,
+        makeCTopicKeyedCallback(callback, user_data), nullptr);
+}
+
+int omni_runtime_unsubscribe_topic_key_for_service(omni_runtime_t* runtime,
+    const char* publisher_service, const char* topic_name)
+{
+    if (!runtime || !publisher_service || !topic_name) {
+        return OMNI_ERR_INVALID_PARAM;
+    }
+    return runtime->runtime.unsubscribeTopicKey(
+        omnibinder::TopicSubscriptionSelector::service(publisher_service),
+        topic_name);
 }
 
 int omni_runtime_watch_services(omni_runtime_t* runtime,

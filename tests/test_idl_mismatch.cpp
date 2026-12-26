@@ -479,12 +479,72 @@ TEST_F(IdlMismatchTest, TopicSubscribeWithWrongExpectedHashReturnsMismatch) {
     RuntimeThread sub_owner(sub);
     ASSERT_TRUE(waitUntil([&sub]() { return sub.isReady(); }, 100));
     std::atomic<int> hits{0};
-    int ret = sub.subscribeTopic("HashTopic", WRONG_HASH, TopicCallbackMode::EveryFrame,
-        [&hits](uint32_t, const Buffer&) { hits++; },
+    int ret = sub.subscribeTopicKey("HashTopic", WRONG_HASH,
+        [&hits](const TopicKeyedUpdate&, const Buffer&) { hits++; },
         nullptr);
     EXPECT_EQ(ret, static_cast<int>(ErrorCode::ERR_IDL_MISMATCH));
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     EXPECT_EQ(hits.load(), 0);
+
+    // 失败订阅不得残留可投递的数据面绑定：后续更新仍不可见。
+    Buffer payload;
+    ASSERT_TRUE(payload.writeInt32(7));
+    ASSERT_EQ(pub.publishTopicKey("HashTopic", SERVER_HASH, 0, payload), 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_EQ(hits.load(), 0);
+
+    sub_owner.stop();
+    pub_owner.stop();
+}
+
+TEST_F(IdlMismatchTest, TopicFailedResubscribePreservesExistingSubscription) {
+    static const char* kTopic = "ResubHashTopic";
+    OmniRuntime pub;
+    ASSERT_EQ(pub.init("127.0.0.1", SM_PORT), 0);
+    EchoService svc;
+    ASSERT_EQ(pub.registerService(&svc), 0);
+    RuntimeThread pub_owner(pub);
+    ASSERT_TRUE(waitUntil([&pub]() { return pub.isReady(); }, 100));
+    ASSERT_EQ(pub.publishTopic(kTopic, SERVER_HASH, 0), 0);
+
+    OmniRuntime sub;
+    ASSERT_EQ(sub.init("127.0.0.1", SM_PORT), 0);
+    RuntimeThread sub_owner(sub);
+    ASSERT_TRUE(waitUntil([&sub]() { return sub.isReady(); }, 100));
+
+    std::atomic<int> old_hits{0};
+    std::atomic<int> new_hits{0};
+    ASSERT_EQ(sub.subscribeTopicKey(kTopic, SERVER_HASH,
+        [&old_hits](const TopicKeyedUpdate& update, const Buffer&) {
+            if (update.reset || update.snapshot || update.snapshot_end || update.removed) return;
+            old_hits.fetch_add(1);
+        }, nullptr), 0);
+
+    Buffer first;
+    ASSERT_TRUE(first.writeInt32(1));
+    for (int i = 0; i < 100 && old_hits.load() == 0; ++i) {
+        ASSERT_EQ(pub.publishTopicKey(kTopic, SERVER_HASH, 0, first), 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_GT(old_hits.load(), 0);
+
+    // 同 selector 再次订阅：SM 拒绝重复订阅（ERR_REGISTER_FAILED），原订阅必须保持有效。
+    int ret = sub.subscribeTopicKey(kTopic, WRONG_HASH,
+        [&new_hits](const TopicKeyedUpdate& update, const Buffer&) {
+            if (update.reset || update.snapshot || update.snapshot_end || update.removed) return;
+            new_hits.fetch_add(1);
+        }, nullptr);
+    EXPECT_EQ(ret, static_cast<int>(ErrorCode::ERR_REGISTER_FAILED));
+
+    const int old_before = old_hits.load();
+    Buffer second;
+    ASSERT_TRUE(second.writeInt32(2));
+    for (int i = 0; i < 100 && old_hits.load() == old_before; ++i) {
+        ASSERT_EQ(pub.publishTopicKey(kTopic, SERVER_HASH, 0, second), 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    EXPECT_GT(old_hits.load(), old_before);
+    EXPECT_EQ(new_hits.load(), 0);
 
     sub_owner.stop();
     pub_owner.stop();
@@ -497,8 +557,8 @@ TEST_F(IdlMismatchTest, TopicPublisherNotifyWrongHashNotifiesError) {
     ASSERT_TRUE(waitUntil([&sub]() { return sub.isReady(); }, 100));
     std::atomic<int> hits{0};
     std::atomic<int> err_code{0};
-    ASSERT_EQ(sub.subscribeTopic("LateHashTopic", SERVER_HASH, TopicCallbackMode::EveryFrame,
-        [&hits](uint32_t, const Buffer&) { hits++; },
+    ASSERT_EQ(sub.subscribeTopicKey("LateHashTopic", SERVER_HASH,
+        [&hits](const TopicKeyedUpdate&, const Buffer&) { hits++; },
         [&err_code](uint32_t, ErrorCode err, const Buffer&) {
             err_code = static_cast<int>(err);
         }), 0);

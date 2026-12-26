@@ -148,7 +148,10 @@ public:
         ready.result.status.message = "async_ok";
         ready.result.data = makeSensorData(request.request_id, "AsyncRoom");
         ready.publish_time = static_cast<int64_t>(time(NULL));
-        BroadcastAsyncResultReady(ready);
+        int ret = PublishAsyncResultReady(ready);
+        if (ret != 0) {
+            std::fprintf(stderr, "PublishAsyncResultReady failed: %d\n", ret);
+        }
 
         common::StatusResponse ack;
         ack.code = 0;
@@ -250,7 +253,10 @@ int main(int argc, char* argv[]) {
             demo::SensorUpdate msg;
             msg.data = service.GetLatestData();
             msg.publish_time = static_cast<int64_t>(time(NULL));
-            service.BroadcastSensorUpdate(msg);
+            int ret = service.PublishSensorUpdate(msg);
+            if (ret != 0) {
+                std::fprintf(stderr, "PublishSensorUpdate failed: %d\n", ret);
+            }
 
             std::printf("[Broadcast] temp=%.2f humidity=%.2f\n",
                        msg.data.temperature, msg.data.humidity);

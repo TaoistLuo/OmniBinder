@@ -212,7 +212,7 @@ OmniRuntime 是用户使用 OmniBinder 的主要入口，负责与 ServiceManage
 - `OmniRuntime` 对外提供**线程安全公共 API**
 - 内部核心状态由单个 owner event-loop 串行驱动
 - 非 owner 线程发起的同步调用，会投递到 owner event-loop 执行并等待结果
-- `TopicCallback` 与 `ServiceWatchCallback` 默认在 owner event-loop 线程执行
+- `TopicKeyedCallback` 与 `ServiceWatchCallback` 默认在 owner event-loop 线程执行
 - 配置 `setWorkerThreads(N)` 后，`onInvoke`/`onInvokeOneWay` 在固定 N 线程共享池**完全并发**执行（同一服务/同一方法也可能同时执行；业务实现者必须保证线程安全）；owner 仍处理 I/O/控制面/响应发送；所有 RPC 回调共享一个全局有界队列，满时返回 `ERR_BUSY`。默认 0 保持原内联语义
 - `start()` / `stop()` 的并发协作规则见 [线程模型文档](threading-model.md)
 
@@ -222,9 +222,9 @@ OmniRuntime 是用户使用 OmniBinder 的主要入口，负责与 ServiceManage
 |---|---|---|
 | 持续驱动 | `start()` | 线程安全；同一时刻只允许一个线程驱动 event-loop |
 | 停止 | `stop()` | 可从任意线程并发调用 |
-| 同步阻塞 | `lookupService()`、`listServices()`、`listServiceInstances()`、`queryInterfaces()`、`invoke()`、`connectServiceInstance()`、`disconnectServiceInstance()`、`publishTopic()`、`subscribeTopic()` | 可从任意线程安全调用，但内部发送/等待/状态写入由 owner event-loop 串行处理 |
-| 异步/配置 | `invokeOneWay()`、`broadcast()`、`setHeartbeatPolicy()`、`setDefaultTimeout()`、`setWorkerThreads()`、`setWorkerQueueLimit()` | 可从任意线程安全调用；`setHeartbeatPolicy` 必须在 `init()` 前调用；worker 配置必须在 `start()` 前调用，不投递 event-loop |
-| 回调 | `TopicCallback`、`ServiceWatchCallback` | 默认在 owner event-loop 线程执行 |
+| 同步阻塞 | `lookupService()`、`listServices()`、`listServiceInstances()`、`queryInterfaces()`、`invoke()`、`connectServiceInstance()`、`disconnectServiceInstance()`、`publishTopic()`、`subscribeTopicKey()` | 可从任意线程安全调用，但内部发送/等待/状态写入由 owner event-loop 串行处理 |
+| 异步/配置 | `invokeOneWay()`、`setHeartbeatPolicy()`、`setDefaultTimeout()`、`setWorkerThreads()`、`setWorkerQueueLimit()` | 可从任意线程安全调用；`setHeartbeatPolicy` 必须在 `init()` 前调用；worker 配置必须在 `start()` 前调用，不投递 event-loop |
+| 回调 | `TopicKeyedCallback`、`ServiceWatchCallback` | 默认在 owner event-loop 线程执行 |
 
 #### 超时与阻塞语义
 
@@ -304,13 +304,28 @@ typedef std::function<void(uint64_t watch_id,
                            const ServiceIdentity& identity,
                            bool online)> ServiceWatchCallback;
 
-// 话题消息回调
-typedef std::function<void(uint32_t topic_id, const Buffer& data)> TopicCallback;
+// 所有 topic 都是 map<key, {version, value}>；无 key topic 固定使用 key 0
+enum TopicFlag : uint8_t {
+    TOPIC_FLAG_REMOVED      = 1,
+    TOPIC_FLAG_SNAPSHOT     = 2,
+    TOPIC_FLAG_RESET        = 4,
+    TOPIC_FLAG_SNAPSHOT_END = 8
+};
 
-// 话题消息回调（携带来源实例身份，决策 D5）
-// host_id / instance_id: 发布该消息的服务实例身份
-typedef std::function<void(const std::string& host_id, const std::string& instance_id,
-                           uint32_t topic_id, const Buffer& data)> TopicSourceCallback;
+struct TopicKeyedUpdate {
+    std::string publisher_service;
+    std::string host_id;
+    std::string instance_id;
+    uint32_t topic_id;
+    uint64_t epoch;
+    uint64_t key;
+    uint64_t version;
+    bool removed, snapshot, reset, snapshot_end;
+};
+
+// value 仅在回调期间有效；reset/snapshot_end/removed 时无业务意义
+typedef std::function<void(const TopicKeyedUpdate& update, const Buffer& value)>
+    TopicKeyedCallback;
 
 // 话题错误回调
 typedef std::function<void(uint32_t topic_id, ErrorCode error, const Buffer& raw_data)> TopicErrorCallback;
@@ -548,82 +563,42 @@ public:
     // 取消一个 watch 组
     int unwatchServices(uint64_t watch_id);
 
-    // ---- 话题/广播 ----
+    // ---- 话题（统一 keyed latest-only 模型） ----
 
-    // 声明发布话题
-    // topic_name: 话题名
-    // 返回: 0 成功，负值为错误码
-    // 声明发布话题（携带 IDL 哈希与周期）
-    // topic_name: 话题名
-    // idl_hash:   发布者 topic IDL 哈希（由 omni-idlc 生成；0 表示不声明）
-    // period_ms:  周期刷新间隔（ms）；0 表示每次 broadcast 只立即发送一次
-    // 返回: 0 成功，负值为错误码
-    // 注意: 订阅者声明了期望哈希时，发布者哈希会经 SM 转发给订阅者，
-    //       不一致将导致订阅失败（ERR_IDL_MISMATCH）且不投递数据
+    // 声明发布 topic；period_ms 是 topic 级固定完整快照周期（0=不周期刷新），
+    // 不因 publish/remove 更新重置。订阅者哈希校验失败返回 ERR_IDL_MISMATCH。
     int publishTopic(const std::string& topic_name, uint32_t idl_hash, uint32_t period_ms);
 
-    // 广播最新状态快照（发送给所有订阅者）
-    // topic_id: 话题ID
-    // data: 完整的最新状态快照
-    // 返回: 0 成功，负值为错误码
-    // 行为: 更新缓存、seq 递增、立即发送；period_ms > 0 时把周期定时器重置为本次调用后 period_ms
-    int broadcast(uint32_t topic_id, const Buffer& data);
+    // 低层 keyed 发布/删除；首次 publishTopicKey 自动向 SM 声明 topic。
+    // 每次成功更新/删除使该 key 的 version 递增并立即发送 delta；remove 不存在 key 返回 0。
+    int publishTopicKey(const std::string& topic_name, uint32_t idl_hash,
+                        uint64_t key, const Buffer& value);
+    int removeTopicKey(const std::string& topic_name, uint64_t key);
 
-    // 订阅回调模式：EveryFrame 每帧回调（含同 seq 周期重发）；OnChange 仅证明有新版本时回调
-    enum class TopicCallbackMode : uint8_t { EveryFrame = 0, OnChange = 1 };
-
-    // 订阅话题
-    // topic_name: 话题名
-    // mode:       回调模式
-    // on_message: 消息回调（在 owner event-loop 线程执行）
-    // on_error:   订阅错误回调
-    int subscribeTopic(const std::string& topic_name, TopicCallbackMode mode,
-                       const TopicCallback& on_message,
-                       const TopicErrorCallback& on_error);
-
-    // 订阅话题（携带期望 IDL 哈希）
-    int subscribeTopic(const std::string& topic_name,
-                       uint32_t expected_idl_hash,
-                       TopicCallbackMode mode,
-                       const TopicCallback& on_message,
-                       const TopicErrorCallback& on_error);
-
-    // 取消订阅话题
-    int unsubscribeTopic(const std::string& topic_name);
+    // 订阅 topic keyed 更新（默认空选择器匹配任意发布来源）。
+    // 回调按来源隔离 reset -> snapshot... -> snapshot_end，之后收到 delta/removed。
+    int subscribeTopicKey(const std::string& topic_name, uint32_t expected_idl_hash,
+                          const TopicKeyedCallback& on_update,
+                          const TopicErrorCallback& on_error);
+    int unsubscribeTopicKey(const std::string& topic_name);
 
     // 话题订阅选择器：服务级（全部实例）/ 实例级（指定实例）
-    // 服务级与实例级共用 TopicSourceCallback（回调携带来源实例身份）
     struct TopicSubscriptionSelector {
         std::string publisher_service;  // 发布者服务名
-        std::string host_id;            // 实例级：目标 host_id
         std::string instance_id;        // 实例级：目标实例标识
         bool        instance_level;     // true 实例级；false 服务级
         static TopicSubscriptionSelector service(const std::string& publisher_service);
         static TopicSubscriptionSelector instance(const std::string& publisher_service,
-                                                  const std::string& host_id,
                                                   const std::string& instance_id);
     };
 
-    // 按选择器订阅话题（服务级 / 实例级，回调携带来源实例身份）
-    // selector:           订阅选择器
-    // topic_name:         话题名
-    // expected_idl_hash:  订阅者期望的 topic IDL 哈希（0 表示不校验）
-    // on_message:         收到广播时的回调（host_id/instance_id 为发布者实例身份）
-    // on_error:           订阅错误回调
-    // 返回: 0 成功；发布者哈希与期望不一致时返回 ERR_IDL_MISMATCH
-    // 注意: 服务级订阅该发布者服务的全部实例，每个实例使用独立数据面连接；
-    //       实例级仅订阅指定实例。另有仅按主题名、匹配任意服务发布的该主题的
-    //       subscribeTopic(topic_name, ...) 变体（见 2.2 节），与选择器版本并存。
-    int subscribeTopic(const TopicSubscriptionSelector& selector,
-                       const std::string& topic_name,
-                       uint32_t expected_idl_hash,
-                       TopicCallbackMode mode,
-                       const TopicSourceCallback& on_message,
-                       const TopicErrorCallback& on_error);
-
-    // 按选择器取消订阅话题（与 subscribeTopic 选择器一一对应）
-    int unsubscribeTopic(const TopicSubscriptionSelector& selector,
-                         const std::string& topic_name);
+    // 按选择器订阅/取消订阅；TopicKeyedUpdate 携带来源 publisher_service/instance_id。
+    int subscribeTopicKey(const TopicSubscriptionSelector& selector,
+                          const std::string& topic_name, uint32_t expected_idl_hash,
+                          const TopicKeyedCallback& on_update,
+                          const TopicErrorCallback& on_error);
+    int unsubscribeTopicKey(const TopicSubscriptionSelector& selector,
+                            const std::string& topic_name);
 
     // ---- 配置 ----
 
@@ -1243,7 +1218,7 @@ C API 需要手动管理内存。完整规则（含失败路径、回调借用�
 
 对于 C 语言用户，提供一套完整的 C 风格 API 封装，覆盖客户端调用、服务端注册、Buffer 操作、话题订阅与服务状态 watch。
 
-句柄 API 对关键 NULL 参数做防御性拒绝：`omni_runtime_init`（runtime/sm_host）、`omni_runtime_invoke`（runtime/service_name/request/response）、`omni_runtime_invoke_oneway`、`omni_runtime_watch_services`、`omni_runtime_unwatch_services`、`omni_runtime_unsubscribe_topic`，以及 `omni_runtime_register_service`/`omni_runtime_broadcast`/`omni_runtime_subscribe_topic` 均返回 `-1`；`omni_service_create(NULL, ...)` 返回 `NULL`，`omni_fnv1a_32(NULL)` 返回 `0`。
+句柄 API 对关键 NULL 参数做防御性拒绝：`omni_runtime_init`（runtime/sm_host）、`omni_runtime_invoke`（runtime/service_name/request/response）、`omni_runtime_invoke_oneway`、`omni_runtime_watch_services`、`omni_runtime_unwatch_services`、`omni_runtime_unsubscribe_topic_key`，以及 `omni_runtime_register_service`/`omni_runtime_publish_topic_key`/`omni_runtime_subscribe_topic_key` 均返回 `-1`；`omni_service_create(NULL, ...)` 返回 `NULL`，`omni_fnv1a_32(NULL)` 返回 `0`。
 
 ### 6.1 类型定义
 
@@ -1305,8 +1280,11 @@ typedef struct omni_runtime_stats_t {
 typedef int (*omni_invoke_callback_t)(uint32_t method_id,
     const omni_buffer_t* request, omni_buffer_t* response, void* user_data);
 
-typedef void (*omni_topic_callback_t)(uint32_t topic_id,
-    const omni_buffer_t* data, void* user_data);
+typedef void (*omni_topic_keyed_callback_t)(
+    uint32_t topic_id, const char* publisher_service,
+    const char* host_id, const char* instance_id,
+    uint64_t epoch, uint64_t key, uint64_t version, int flags,
+    const omni_buffer_t* value, void* user_data);
 
 typedef struct omni_service_watch_request_t {
     const char* service_name;   /* 必填 */
@@ -1506,21 +1484,32 @@ int  omni_runtime_invoke_oneway_instance(omni_runtime_t* runtime, const char* se
 
 ```c
 
-/* 话题 */
-typedef enum omni_topic_callback_mode_t {
-    OMNI_TOPIC_CALLBACK_EVERY_FRAME = 0,
-    OMNI_TOPIC_CALLBACK_ON_CHANGE   = 1
-} omni_topic_callback_mode_t;
+/* 话题（统一 keyed 模型） */
+#define OMNI_TOPIC_FLAG_REMOVED      1
+#define OMNI_TOPIC_FLAG_SNAPSHOT     2
+#define OMNI_TOPIC_FLAG_RESET        4
+#define OMNI_TOPIC_FLAG_SNAPSHOT_END 8
+
+typedef void (*omni_topic_keyed_callback_t)(
+    uint32_t topic_id, const char* publisher_service,
+    const char* host_id, const char* instance_id,
+    uint64_t epoch, uint64_t key, uint64_t version, int flags,
+    const omni_buffer_t* value, void* user_data);
 
 int  omni_runtime_publish_topic(omni_runtime_t* runtime, const char* topic_name,
          uint32_t idl_hash, uint32_t period_ms);
-int  omni_runtime_broadcast(omni_runtime_t* runtime, uint32_t topic_id,
-         const omni_buffer_t* data);
-int  omni_runtime_subscribe_topic(omni_runtime_t* runtime, const char* topic_name,
-         uint32_t expected_idl_hash, omni_topic_callback_mode_t mode,
-         omni_topic_callback_t callback, void* user_data);
-int  omni_runtime_unsubscribe_topic(omni_runtime_t* runtime, const char* topic_name);
-
+int  omni_runtime_publish_topic_key(omni_runtime_t* runtime, const char* topic_name,
+         uint32_t idl_hash, uint64_t key, const omni_buffer_t* value);
+int  omni_runtime_remove_topic_key(omni_runtime_t* runtime, const char* topic_name,
+         uint64_t key);
+int  omni_runtime_subscribe_topic_key(omni_runtime_t* runtime, const char* topic_name,
+         uint32_t expected_idl_hash, omni_topic_keyed_callback_t callback, void* user_data);
+int  omni_runtime_unsubscribe_topic_key(omni_runtime_t* runtime, const char* topic_name);
+int  omni_runtime_subscribe_topic_key_for_service(omni_runtime_t* runtime,
+         const char* publisher_service, const char* topic_name,
+         uint32_t expected_idl_hash, omni_topic_keyed_callback_t callback, void* user_data);
+int  omni_runtime_unsubscribe_topic_key_for_service(omni_runtime_t* runtime,
+         const char* publisher_service, const char* topic_name);
 /* 服务状态 watch */
 int  omni_runtime_watch_services(omni_runtime_t* runtime,
          const omni_service_watch_request_t* requests, uint32_t count,

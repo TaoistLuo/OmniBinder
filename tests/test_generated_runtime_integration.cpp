@@ -101,6 +101,8 @@ static const std::string kCppHarnessTemplate = R"CPP(
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <thread>
 #include <chrono>
 #include <string>
@@ -395,8 +397,10 @@ int main() {
     }
     assert(proxy.isConnected());
     std::atomic<int> topic_hits(0);
-    proxy.SubscribeItemTopic(omnibinder::TopicCallbackMode::OnChange,
-        [&topic_hits](const demo::ItemTopic&) { topic_hits++; });
+    proxy.SubscribeItemTopic([&topic_hits](const demo::ItemTopicUpdate& update) {
+        if (update.reset || update.snapshot || update.snapshot_end || update.removed) return;
+        topic_hits++;
+    });
     TcpConnection broadcast_rogue;
     assert(connectTcp(broadcast_rogue, "127.0.0.1", server.service.port()));
     Message bad_broadcast(MessageType::MSG_BROADCAST, 9002);
@@ -407,6 +411,113 @@ int main() {
     }
     assert(topic_hits.load() == 0);
     broadcast_rogue.close();
+
+    demo::ItemState item_state;
+    item_state.count = 20;
+    item_state.level = 2;
+    assert(server.service.PublishItemState(2u, item_state) == 0);
+    item_state.count = 10;
+    item_state.level = 1;
+    assert(server.service.PublishItemState(1u, item_state) == 0);
+
+    std::mutex keyed_mu;
+    std::map<uint32_t, int> keyed_values;
+    std::map<uint32_t, uint64_t> keyed_versions;
+    std::atomic<int> keyed_deltas(0);
+    std::atomic<int> keyed_snapshots(0);
+    std::atomic<int> keyed_removals(0);
+    proxy.SubscribeItemState([&](const demo::ItemStateUpdate& update) {
+        std::lock_guard<std::mutex> lock(keyed_mu);
+        if (update.reset) {
+            keyed_values.clear();
+            keyed_versions.clear();
+            return;
+        }
+        if (update.snapshot_end) return;
+        if (update.removed) {
+            keyed_values.erase(update.item_id);
+            keyed_versions.erase(update.item_id);
+            keyed_removals.fetch_add(1);
+            return;
+        }
+        keyed_values[update.item_id] = update.value.count;
+        keyed_versions[update.item_id] = update.version;
+        if (update.snapshot) keyed_snapshots.fetch_add(1);
+        else keyed_deltas.fetch_add(1);
+    });
+    auto wait_keyed = [&](const std::function<bool()>& predicate, int timeout_ms) {
+        for (int waited = 0; waited < timeout_ms; waited += 10) {
+            {
+                std::lock_guard<std::mutex> lock(keyed_mu);
+                if (predicate()) return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        std::lock_guard<std::mutex> lock(keyed_mu);
+        return predicate();
+    };
+    assert(wait_keyed([&]() {
+        return keyed_values.size() == 2u && keyed_values[1] == 10 && keyed_values[2] == 20;
+    }, 5000));
+    assert(keyed_snapshots.load() >= 2);
+    assert(keyed_deltas.load() == 0);
+
+    item_state.count = 11;
+    assert(server.service.PublishItemState(1u, item_state) == 0);
+    assert(wait_keyed([&]() {
+        return keyed_values[1] == 11 && keyed_values[2] == 20;
+    }, 3000));
+    assert(keyed_deltas.load() == 1);
+
+    assert(server.service.RemoveItemState(2u) == 0);
+    assert(wait_keyed([&]() { return keyed_values.find(2) == keyed_values.end(); }, 3000));
+    {
+        std::lock_guard<std::mutex> lock(keyed_mu);
+        assert(keyed_values[1] == 11);
+    }
+    assert(keyed_removals.load() == 1);
+
+    item_state.count = 30;
+    assert(server.service.PublishItemState(3u, item_state) == 0);
+    assert(wait_keyed([&]() {
+        return keyed_values.size() == 2u && keyed_values[3] == 30;
+    }, 3000));
+    assert(keyed_deltas.load() == 2);
+
+    const int snapshots_before_period = keyed_snapshots.load();
+    uint64_t key1_version = 0;
+    uint64_t key3_version = 0;
+    {
+        std::lock_guard<std::mutex> lock(keyed_mu);
+        key1_version = keyed_versions[1];
+        key3_version = keyed_versions[3];
+    }
+    for (int i = 0; i < 200 && keyed_snapshots.load() < snapshots_before_period + 2; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(keyed_snapshots.load() >= snapshots_before_period + 2);
+    {
+        std::lock_guard<std::mutex> lock(keyed_mu);
+        assert(keyed_values[1] == 11);
+        assert(keyed_values[3] == 30);
+        assert(keyed_values.find(2) == keyed_values.end());
+        assert(keyed_versions[1] == key1_version);
+        assert(keyed_versions[3] == key3_version);
+    }
+
+    proxy.UnsubscribeItemState();
+    const int deltas_after_unsubscribe = keyed_deltas.load();
+    const int snapshots_after_unsubscribe = keyed_snapshots.load();
+    item_state.count = 12;
+    assert(server.service.PublishItemState(1u, item_state) == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    {
+        std::lock_guard<std::mutex> lock(keyed_mu);
+        assert(keyed_values[1] == 11);
+        assert(keyed_deltas.load() == deltas_after_unsubscribe);
+        assert(keyed_snapshots.load() == snapshots_after_unsubscribe);
+    }
+
     sub_runtime.stop();
     sub_tid.join();
 
@@ -531,6 +642,8 @@ static const std::string kCHarnessTemplate = R"CPP(
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <thread>
 #include <chrono>
 #include <string>
@@ -778,10 +891,43 @@ static void rawReplyThread(void* arg) {
     ctx->done = true;
 }
 
-static void topicCallback(const demo_ItemTopic* msg, void* user_data) {
-    (void)msg;
+static void topicCallback(const demo_ItemTopicUpdate* update, void* user_data) {
+    if (update->flags & (OMNI_TOPIC_FLAG_RESET | OMNI_TOPIC_FLAG_SNAPSHOT
+                         | OMNI_TOPIC_FLAG_SNAPSHOT_END | OMNI_TOPIC_FLAG_REMOVED)) return;
     std::atomic<int>* hits = static_cast<std::atomic<int>*>(user_data);
     (*hits)++;
+}
+
+struct CKeyedCtx {
+    std::mutex mu;
+    std::map<uint32_t, int> values;
+    std::map<uint32_t, uint64_t> versions;
+    std::atomic<int> deltas;
+    std::atomic<int> snapshots;
+    std::atomic<int> removals;
+    CKeyedCtx() : deltas(0), snapshots(0), removals(0) {}
+};
+
+static void keyedCallback(const demo_ItemStateUpdate* update, void* user_data) {
+    CKeyedCtx* ctx = static_cast<CKeyedCtx*>(user_data);
+    if (!ctx || !update) return;
+    std::lock_guard<std::mutex> lock(ctx->mu);
+    if (update->flags & OMNI_TOPIC_FLAG_RESET) {
+        ctx->values.clear();
+        ctx->versions.clear();
+        return;
+    }
+    if (update->flags & OMNI_TOPIC_FLAG_SNAPSHOT_END) return;
+    if (update->flags & OMNI_TOPIC_FLAG_REMOVED) {
+        ctx->values.erase(update->item_id);
+        ctx->versions.erase(update->item_id);
+        ctx->removals.fetch_add(1);
+        return;
+    }
+    ctx->values[update->item_id] = update->value.count;
+    ctx->versions[update->item_id] = update->version;
+    if (update->flags & OMNI_TOPIC_FLAG_SNAPSHOT) ctx->snapshots.fetch_add(1);
+    else ctx->deltas.fetch_add(1);
 }
 
 int main() {
@@ -834,7 +980,7 @@ int main() {
     }
     assert(omni_runtime_is_ready(sub_runtime));
     std::atomic<int> topic_hits(0);
-    demo_ItemService_proxy_subscribe_item_topic(&proxy, OMNI_TOPIC_CALLBACK_ON_CHANGE, topicCallback, &topic_hits);
+    demo_ItemService_proxy_subscribe_item_topic(&proxy, topicCallback, &topic_hits);
     omnibinder::TcpConnection broadcast_rogue;
     assert(connectTcp(broadcast_rogue, "127.0.0.1", omni_service_port(server.service)));
     omnibinder::Message bad_broadcast(omnibinder::MessageType::MSG_BROADCAST, 9202);
@@ -845,6 +991,96 @@ int main() {
     }
     assert(topic_hits.load() == 0);
     broadcast_rogue.close();
+
+    demo_ItemState item_state;
+    demo_ItemState_init(&item_state);
+    item_state.count = 20;
+    item_state.level = 2;
+    assert(demo_ItemService_publish_item_state(server.runtime, 2u, &item_state) == 0);
+    item_state.count = 10;
+    item_state.level = 1;
+    assert(demo_ItemService_publish_item_state(server.runtime, 1u, &item_state) == 0);
+
+    CKeyedCtx keyed_ctx;
+    assert(demo_ItemService_proxy_subscribe_item_state(
+        &proxy, keyedCallback, &keyed_ctx) == 0);
+    auto wait_c_keyed = [&](const std::function<bool()>& predicate, int timeout_ms) {
+        for (int waited = 0; waited < timeout_ms; waited += 10) {
+            {
+                std::lock_guard<std::mutex> lock(keyed_ctx.mu);
+                if (predicate()) return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        std::lock_guard<std::mutex> lock(keyed_ctx.mu);
+        return predicate();
+    };
+    assert(wait_c_keyed([&]() {
+        return keyed_ctx.values.size() == 2u
+            && keyed_ctx.values[1] == 10 && keyed_ctx.values[2] == 20;
+    }, 5000));
+    assert(keyed_ctx.snapshots.load() >= 2);
+    assert(keyed_ctx.deltas.load() == 0);
+
+    item_state.count = 11;
+    assert(demo_ItemService_publish_item_state(server.runtime, 1u, &item_state) == 0);
+    assert(wait_c_keyed([&]() {
+        return keyed_ctx.values[1] == 11 && keyed_ctx.values[2] == 20;
+    }, 3000));
+    assert(keyed_ctx.deltas.load() == 1);
+
+    assert(demo_ItemService_remove_item_state(server.runtime, 2u) == 0);
+    assert(wait_c_keyed([&]() {
+        return keyed_ctx.values.find(2) == keyed_ctx.values.end();
+    }, 3000));
+    {
+        std::lock_guard<std::mutex> lock(keyed_ctx.mu);
+        assert(keyed_ctx.values[1] == 11);
+    }
+    assert(keyed_ctx.removals.load() == 1);
+
+    item_state.count = 30;
+    assert(demo_ItemService_publish_item_state(server.runtime, 3u, &item_state) == 0);
+    assert(wait_c_keyed([&]() {
+        return keyed_ctx.values.size() == 2u && keyed_ctx.values[3] == 30;
+    }, 3000));
+    assert(keyed_ctx.deltas.load() == 2);
+
+    const int c_snapshots_before = keyed_ctx.snapshots.load();
+    uint64_t c_key1_version = 0;
+    uint64_t c_key3_version = 0;
+    {
+        std::lock_guard<std::mutex> lock(keyed_ctx.mu);
+        c_key1_version = keyed_ctx.versions[1];
+        c_key3_version = keyed_ctx.versions[3];
+    }
+    for (int i = 0; i < 200 && keyed_ctx.snapshots.load() < c_snapshots_before + 2; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(keyed_ctx.snapshots.load() >= c_snapshots_before + 2);
+    {
+        std::lock_guard<std::mutex> lock(keyed_ctx.mu);
+        assert(keyed_ctx.values[1] == 11);
+        assert(keyed_ctx.values[3] == 30);
+        assert(keyed_ctx.values.find(2) == keyed_ctx.values.end());
+        assert(keyed_ctx.versions[1] == c_key1_version);
+        assert(keyed_ctx.versions[3] == c_key3_version);
+    }
+
+    assert(demo_ItemService_proxy_unsubscribe_item_state(&proxy) == 0);
+    const int c_deltas_after_unsubscribe = keyed_ctx.deltas.load();
+    const int c_snapshots_after_unsubscribe = keyed_ctx.snapshots.load();
+    item_state.count = 12;
+    assert(demo_ItemService_publish_item_state(server.runtime, 1u, &item_state) == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    {
+        std::lock_guard<std::mutex> lock(keyed_ctx.mu);
+        assert(keyed_ctx.values[1] == 11);
+        assert(keyed_ctx.deltas.load() == c_deltas_after_unsubscribe);
+        assert(keyed_ctx.snapshots.load() == c_snapshots_after_unsubscribe);
+    }
+    demo_ItemState_destroy(&item_state);
+
     demo_ItemService_proxy_destroy(&proxy);
     omni_runtime_stop(sub_runtime);
     sub_tid.join();
@@ -1095,9 +1331,14 @@ protected:
             "topic ItemTopic {\n"
             "    Item item;\n"
             "}\n"
+            "topic ItemState keyed by uint32 item_id {\n"
+            "    int32 count;\n"
+            "    int32 level;\n"
+            "}\n"
             "service ItemService {\n"
             "    Item echoItem(Item item);\n"
             "    publishes ItemTopic period 0;\n"
+            "    publishes ItemState period 100;\n"
             "}";
 
         idl_path_ = dir_ + "/guarded.bidl";

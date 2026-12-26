@@ -114,16 +114,19 @@ public:
 
     // 话题声明（向 SM 注册发布/订阅关系）
     int publishTopic(const std::string& topic_name, uint32_t idl_hash, uint32_t period_ms);
-    int subscribeTopic(const std::string& topic_name, uint32_t expected_idl_hash,
-                       TopicCallbackMode mode, const TopicCallback& on_msg,
-                       const TopicErrorCallback& on_err);
-    int subscribeTopic(const TopicSubscriptionSelector& selector,
-                       const std::string& topic_name, uint32_t expected_idl_hash,
-                       TopicCallbackMode mode, const TopicSourceCallback& on_msg,
-                       const TopicErrorCallback& on_err);
-    int unsubscribeTopic(const std::string& topic_name);
-    int unsubscribeTopic(const TopicSubscriptionSelector& selector,
-                         const std::string& topic_name);
+    int publishTopicKey(const std::string& topic_name, uint32_t idl_hash,
+                        uint64_t key, const Buffer& value);
+    int removeTopicKey(const std::string& topic_name, uint64_t key);
+    int subscribeTopicKey(const std::string& topic_name, uint32_t expected_idl_hash,
+                          const TopicKeyedCallback& on_update,
+                          const TopicErrorCallback& on_error);
+    int subscribeTopicKey(const TopicSubscriptionSelector& selector,
+                          const std::string& topic_name, uint32_t expected_idl_hash,
+                          const TopicKeyedCallback& on_update,
+                          const TopicErrorCallback& on_error);
+    int unsubscribeTopicKey(const std::string& topic_name);
+    int unsubscribeTopicKey(const TopicSubscriptionSelector& selector,
+                            const std::string& topic_name);
 
     // 服务状态 watch
     int watchServices(const std::vector<ServiceWatchRequest>& requests,
@@ -160,9 +163,6 @@ public:
                uint32_t idl_hash, const Buffer& req, Buffer& resp, uint32_t timeout_ms);
     int invokeOneWay(const std::string& name, uint32_t iface_id, uint32_t method_id,
                      uint32_t idl_hash, const Buffer& req);
-
-    // 话题广播（数据面直连，不经过 SM）
-    int broadcast(uint32_t topic_id, const Buffer& data);
 
     // ============================================================
     // 诊断 — 运行时可观测性
@@ -249,8 +249,7 @@ private:
     int subscribeTopicInternal(const TopicSubscriptionSelector& selector,
                                const std::string& topic_name,
                                uint32_t expected_idl_hash,
-                               TopicCallbackMode mode,
-                               const TopicSourceCallback& cb,
+                               const TopicKeyedCallback& cb,
                                const TopicErrorCallback& on_err);
     // 发布端最新值缓存与周期刷新
     TopicPublishState* findTopicPublish(const std::string& topic_name);
@@ -265,8 +264,18 @@ private:
     void removeTopicPublishersByOwner(const std::string& owner_service);
     int sendBroadcastFrame(uint32_t topic_id, uint64_t epoch, uint64_t seq,
                            const Buffer& data);
+    // 统一 topic keyed 发布/快照（沿用 topic 关系发现与直连数据面）
+    int publishTopicKeyInternal(const std::string& topic_name, uint32_t idl_hash,
+                                uint64_t key, const Buffer& value, bool removed);
+    int sendTopicSnapshot(LocalServiceEntry* entry, const std::string& service_name,
+                          int client_id, bool is_shm, uint32_t topic_id);
+    int sendTopicFrameToClient(LocalServiceEntry* entry, int client_id, bool is_shm,
+                               uint32_t topic_id, uint64_t epoch, uint64_t seq,
+                               const Buffer& data);
     int unsubscribeTopicInternal(const TopicSubscriptionSelector& selector,
                                  const std::string& topic_name);
+    void rollbackNewTopicSubscription(const TopicSubscriptionSelector& selector,
+                                      const std::string& topic_name);
     int getStatsInternal(RuntimeStats& stats);
     int resetStatsInternal();
 

@@ -140,7 +140,7 @@
 
 ### 话题发布/订阅延迟
 
-测量服务端执行 `BroadcastPerfTopic` 时写入的 `send_time_us` 到客户端订阅回调执行的时间。
+测量服务端执行 `PublishPerfTopic` 时写入的 `send_time_us` 到客户端订阅回调执行的时间。
 服务端以 500us 间隔轮转发布各 payload size，客户端使用 owner event-loop 收包，与 RPC benchmark 的热事件循环条件对齐。
 
 **Topic pub/sub (0 bytes)**

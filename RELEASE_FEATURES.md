@@ -40,13 +40,22 @@ OmniBinder 提供统一的服务化通信模型，用于连接同一设备内的
 - 多模块状态同步
 - 监控数据分发
 
-发布者与订阅者通过统一机制建立关系，数据面走高效通信路径。2.0.0 起广播语义明确为 latest-only：
+发布者与订阅者通过统一机制建立关系，数据面走高效通信路径。所有 topic 都是
+`map<key,{version,value}>` 的 latest-only 状态表，没有独立 state 概念：
 
-- IDL 通过 `publishes Topic period <毫秒>;` 声明发布策略；省略或 `period 0` 表示只发一次；
-- 应用每次调用广播时更新最新快照缓存、递增样本 `seq` 并立即发送；若 `period > 0`，同时把周期定时器重置为从本次调用起算 `period`；
-- 周期到期重发缓存中的同一份最新快照，沿用同一 `seq`，不递增版本；
-- 每条广播携带发布者 `epoch + seq`，订阅端按发布者实例独立过滤：旧 `seq` 丢弃，同 `seq` 仅 `EveryFrame` 回调，`OnChange` 仅在 `epoch` 变化或 `seq` 更新时回调；
-- 广播 payload 应是完整、自包含的最新状态快照，不是增量补丁或必须逐条送达的事件流；逐条事件/命令应走 RPC 或可靠通道。
+- IDL 通过 `publishes Topic period <毫秒>;` 声明固定周期；省略或 `period 0` 表示不周期刷新。
+  可选 `topic T keyed by uint32|uint64 key_name` 声明多个槽位；无 key topic 固定隐式 key 0。
+- 每次 Publish 更新一个 key 并递增该 key 的 `version`，立即发送 delta；Remove 删除存在的 key
+  并发送 removed。更新不会重置周期 timer。
+- `period > 0` 时定时发送完整当前 key 表的权威快照：`reset + 每个 key 的 snapshot +
+  snapshot_end`，每个 key 保持原 version；空表也发送 reset + snapshot_end。
+- 新订阅/重连接也会先收到该订阅快照。来源逻辑身份是
+  `(publisher_service, instance_id)`，`host_id` 仅端点元数据；各来源独立维护 key/version，
+  不跨实例合并或去重。生成 Proxy 对普通 delta/removed 按来源内 per-key version 去重；
+  reset 只清该来源基线，随后快照条目以 `snapshot=true` 重新交付用于重建当前表，不计为新 delta。
+  生成代码把来源身份、reset/snapshot/snapshot_end/removed/version/value 通过类型化 Update 回调暴露。
+- topic 不保证每个 transient 变化都送达，也没有逐条 ack/重试/历史回放；需要逐条可靠处理的
+  离散事实属于后续独立的 event QoS1 机制。
 
 ### 3. 服务状态 Watch
 

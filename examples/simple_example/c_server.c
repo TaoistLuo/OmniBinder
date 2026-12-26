@@ -78,7 +78,10 @@ int main(int argc, char* argv[]) {
         demo_Update_init(&update);
         update.value = ++counter;
         update.text = omni_strdup("tick");
-        demo_ExampleService_broadcast_update(runtime, &update);
+        int ret = demo_ExampleService_publish_update(runtime, &update);
+        if (ret != 0) {
+            fprintf(stderr, "publish_update failed: %d\n", ret);
+        }
         printf("publish Update value=%d text=%s\n", update.value, update.text);
         demo_Update_destroy(&update);
     }

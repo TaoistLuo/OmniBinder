@@ -1950,7 +1950,7 @@ TEST(IdlCompilerTest, CodegenCppAndCMalformedDeserializeGuardsAllTypeClasses) {
     ASSERT_TRUE(cpp.find("if (cnt0 > omnibinder::MAX_ARRAY_ELEMENTS) return false;") != std::string::npos);
     ASSERT_TRUE(cpp.find("buf.remaining() / 4u") != std::string::npos);
     ASSERT_TRUE(cpp.find("omnibinder::MAX_MESSAGE_SIZE / sizeof(int32_t)") != std::string::npos);
-    ASSERT_TRUE(cpp.find("if (!msg.deserialize(buf)) return;") != std::string::npos);
+    ASSERT_TRUE(cpp.find("if (!out.value.deserialize(buf)) return;") != std::string::npos);
     ASSERT_TRUE(cpp.find("GuardedServiceProxy::echo(const AllTypes& input)") != std::string::npos);
     ASSERT_TRUE(cpp.find("int ret = runtime_.invoke(connectionKey(), 0x") != std::string::npos);
     ASSERT_TRUE(cpp.find("if (ret != 0) return omnibinder::Result<AllTypes>(ret);") != std::string::npos);
@@ -1961,7 +1961,7 @@ TEST(IdlCompilerTest, CodegenCppAndCMalformedDeserializeGuardsAllTypeClasses) {
     ASSERT_TRUE(c_header.find("int demo_AllTopic_deserialize(demo_AllTopic* self, omni_buffer_t* buf);") != std::string::npos);
     ASSERT_TRUE(c_source.find("if (!demo_AllTypes_deserialize(&input, req)) { demo_AllTypes_destroy(&input); omni_buffer_destroy(req); return OMNI_ERR_DESERIALIZE; }") != std::string::npos);
     ASSERT_TRUE(c_source.find("if (!demo_AllTypes_deserialize(result, resp)) { demo_AllTypes_destroy(result); ret = OMNI_ERR_DESERIALIZE; }") != std::string::npos);
-    ASSERT_TRUE(c_source.find("if (!demo_AllTopic_deserialize(&msg, buf)) {") != std::string::npos);
+    ASSERT_TRUE(c_source.find("if (!buf || !demo_AllTopic_deserialize(&update.value, buf)) {") != std::string::npos);
     ASSERT_TRUE(c_source.find("if (!omni_buffer_read_ok(buf)) { goto fail; }") != std::string::npos);
     ASSERT_TRUE(c_source.find("if (self->count > OMNI_MAX_ARRAY_ELEMENTS) { omni_buffer_mark_error(buf, OMNI_ERR_DESERIALIZE); goto fail; }") != std::string::npos);
     ASSERT_TRUE(c_source.find("omni_buffer_remaining(buf) / 4u") != std::string::npos);
@@ -2263,7 +2263,7 @@ TEST(IdlCompilerTest, CodegenUsesFullContextForImportedTypeHashes) {
     removeTree(dir);
 }
 
-TEST(IdlCompilerTest, CodegenPublishPeriodAndSubscribeMode) {
+TEST(IdlCompilerTest, CodegenPublishPeriodAndKeyedSubscribe) {
     const char* src =
         "package demo;\n"
         "topic TemperatureUpdate { int32 value; }\n"
@@ -2291,18 +2291,264 @@ TEST(IdlCompilerTest, CodegenPublishPeriodAndSubscribeMode) {
     const std::string cpp_source = readFile(dir + "/period.cpp");
     const std::string c_header = readFile(dir + "/period_c.h");
     const std::string c_source = readFile(dir + "/period.c");
-    EXPECT_NE(cpp_header.find("SubscribeTemperatureUpdate(omnibinder::TopicCallbackMode mode"),
+    EXPECT_NE(cpp_header.find("typedef std::function<void(const TemperatureUpdateUpdate&)> TemperatureUpdateCallback;"),
               std::string::npos);
+    EXPECT_NE(cpp_header.find("int PublishTemperatureUpdate(const TemperatureUpdate& value);"),
+              std::string::npos);
+    EXPECT_NE(cpp_header.find("int RemoveTemperatureUpdate();"), std::string::npos);
+    EXPECT_NE(cpp_header.find("void SubscribeTemperatureUpdate(const TemperatureUpdateCallback& callback);"),
+              std::string::npos);
+    EXPECT_NE(cpp_header.find("void UnsubscribeTemperatureUpdate();"), std::string::npos);
     EXPECT_NE(cpp_source.find("declarePublishedTopic(\"TemperatureUpdate\", s_TemperatureUpdate_topic_idl_hash, 250u);"),
               std::string::npos);
-    EXPECT_NE(cpp_source.find("s_TemperatureUpdate_topic_idl_hash, mode, "), std::string::npos);
-    EXPECT_NE(cpp_source.find("void SensorProxy::SubscribeTemperatureUpdate(omnibinder::TopicCallbackMode mode"),
+    EXPECT_NE(cpp_source.find("this->runtime()->publishTopicKey(\"TemperatureUpdate\", ::demo::s_TemperatureUpdate_topic_idl_hash"),
               std::string::npos);
-    EXPECT_NE(c_header.find("omni_topic_callback_mode_t mode"), std::string::npos);
+    EXPECT_NE(cpp_source.find("void SensorProxy::SubscribeTemperatureUpdate(const TemperatureUpdateCallback& callback)"),
+              std::string::npos);
+    EXPECT_NE(cpp_source.find("runtime_.subscribeTopicKey("), std::string::npos);
+    EXPECT_NE(cpp_source.find("out.version = update.version;"), std::string::npos);
+    EXPECT_EQ(cpp_header.find("TopicCallbackMode"), std::string::npos);
+    EXPECT_EQ(cpp_source.find("BroadcastTemperatureUpdate"), std::string::npos);
+    EXPECT_NE(c_header.find("typedef struct demo_TemperatureUpdateUpdate {"), std::string::npos);
+    EXPECT_NE(c_header.find("demo_TemperatureUpdate_update_cb"), std::string::npos);
+    EXPECT_NE(c_header.find("int demo_Sensor_publish_temperature_update(omni_runtime_t* _omni_runtime, const demo_TemperatureUpdate* _omni_value);"),
+              std::string::npos);
+    EXPECT_NE(c_header.find("int demo_Sensor_remove_temperature_update(omni_runtime_t* _omni_runtime);"),
+              std::string::npos);
+    EXPECT_NE(c_header.find("demo_Sensor_proxy_subscribe_temperature_update(demo_Sensor_proxy* p, demo_TemperatureUpdate_update_cb callback, void* user_data);"),
+              std::string::npos);
+    EXPECT_EQ(c_header.find("omni_topic_callback_mode_t"), std::string::npos);
     EXPECT_NE(c_source.find("omni_service_add_topic(svc, \"TemperatureUpdate\", 0x"),
               std::string::npos);
     EXPECT_NE(c_source.find("u, 250u);"), std::string::npos);
-    EXPECT_NE(c_source.find("_TOPIC_IDL_HASH, mode,"), std::string::npos);
+    EXPECT_NE(c_source.find("omni_runtime_publish_topic_key(_omni_runtime, \"TemperatureUpdate\", demo_TemperatureUpdate_TOPIC_IDL_HASH"),
+              std::string::npos);
+    EXPECT_NE(c_source.find("omni_runtime_subscribe_topic_key_for_service(p->runtime, \"Sensor\", \"TemperatureUpdate\""),
+              std::string::npos);
+    EXPECT_EQ(c_source.find("broadcast_temperature_update"), std::string::npos);
+}
+
+TEST(IdlCompilerTest, ParserTopicKeyedByUint32AndUint64) {
+    const std::string src =
+        "package demo;\n"
+        "topic SensorSnapshot { int32 temperature_c; }\n"
+        "topic GunStatus keyed by uint32 gun_id { int32 power_w; }\n"
+        "topic DeviceStatus keyed by uint64 device_id { int32 online; }\n";
+    AstFile ast;
+    ParseContext ctx;
+    std::string error;
+    ASSERT_TRUE(parseAndValidate(src, ast, ctx, error)) << error;
+    ASSERT_EQ(ast.topics.size(), 3u);
+
+    EXPECT_EQ(ast.topics[0].key_type, TYPE_VOID);
+    EXPECT_TRUE(ast.topics[0].key_name.empty());
+    EXPECT_EQ(ast.topics[0].fields.size(), 1u);
+
+    EXPECT_EQ(ast.topics[1].key_type, TYPE_UINT32);
+    EXPECT_EQ(ast.topics[1].key_name, "gun_id");
+    ASSERT_EQ(ast.topics[1].fields.size(), 1u);
+    EXPECT_EQ(ast.topics[1].fields[0].name, "power_w");
+
+    EXPECT_EQ(ast.topics[2].key_type, TYPE_UINT64);
+    EXPECT_EQ(ast.topics[2].key_name, "device_id");
+    ASSERT_EQ(ast.topics[2].fields.size(), 1u);
+    EXPECT_EQ(ast.topics[2].fields[0].name, "online");
+}
+
+TEST(IdlCompilerTest, SemanticRejectsInvalidTopicKeys) {
+    const char* bad_sources[] = {
+        "package demo; topic T keyed by int32 id { int32 x; }",
+        "package demo; topic T keyed by string id { int32 x; }",
+        "package demo; topic T keyed by uint32 { int32 x; }",
+        "package demo; topic T keyed by uint32 service { int32 x; }",
+        "package demo; topic T keyed by uint32 version { int32 x; }",
+        "package demo; topic T keyed by uint32 value { int32 x; }",
+        "package demo; topic T keyed by uint32 flags { int32 x; }",
+        "package demo; topic T keyed by uint32 publisher_service { int32 x; }",
+        "package demo; topic T keyed by uint32 instance_id { int32 x; }",
+        "package demo; topic T keyed by uint32 TUpdate { int32 x; }",
+        "package demo; topic T keyed by uint32 NULL { int32 x; }",
+        "package demo; topic T keyed by uint32 omni_impl { int32 x; }",
+        "package demo; topic T keyed by uint32 OMNI_TOPIC_FLAG_RESET { int32 x; }",
+        "package demo; topic T keyed by uint32 demo_T_TOPIC_ID { int32 x; }",
+        "package demo; topic T keyed by uint32 demo_T_TOPIC_IDL_HASH { int32 x; }",
+        "package demo; topic A { int32 a; } topic B keyed by uint32 demo_A_TOPIC_ID { int32 b; }",
+        "package demo; topic T keyed by uint32 nullptr { int32 x; }",
+        "package demo; topic T keyed by uint32 __reserved { int32 x; }",
+        "package demo; topic T keyed by uint32 UINT32_MAX { int32 x; }",
+        "package demo; topic T keyed by uint32 and { int32 x; }",
+        "package demo; topic T keyed by uint32 and_eq { int32 x; }",
+        "package demo; topic T keyed by uint32 bitand { int32 x; }",
+        "package demo; topic T keyed by uint32 bitor { int32 x; }",
+        "package demo; topic T keyed by uint32 compl { int32 x; }",
+        "package demo; topic T keyed by uint32 not { int32 x; }",
+        "package demo; topic T keyed by uint32 not_eq { int32 x; }",
+        "package demo; topic T keyed by uint32 or { int32 x; }",
+        "package demo; topic T keyed by uint32 or_eq { int32 x; }",
+        "package demo; topic T keyed by uint32 xor { int32 x; }",
+        "package demo; topic T keyed by uint32 xor_eq { int32 x; }"
+    };
+    for (size_t i = 0; i < sizeof(bad_sources) / sizeof(bad_sources[0]); ++i) {
+        AstFile ast;
+        ParseContext ctx;
+        std::string error;
+        EXPECT_FALSE(parseAndValidate(bad_sources[i], ast, ctx, error))
+            << "bad keyed topic index " << i;
+        EXPECT_FALSE(error.empty()) << "bad keyed topic index " << i;
+    }
+}
+
+TEST(IdlCompilerTest, CodegenKeyNamesDoNotCollideWithGeneratedIdentifiers) {
+    const std::string src =
+        "package demo;\n"
+        "topic runtime keyed by uint32 runtime { int32 a; }\n"
+        "topic Buf keyed by uint32 buf { int32 b; }\n"
+        "topic TopicOmni keyed by uint32 omnibinder { int32 c; }\n"
+        "topic Shadow keyed by uint32 s_Shadow_topic_idl_hash { int32 d; }\n"
+        "topic UppercaseId keyed by uint32 ID { int32 e; }\n"
+        "service KeyNameSvc {\n"
+        "    int32 Ping();\n"
+        "    publishes runtime;\n"
+        "    publishes Buf;\n"
+        "    publishes TopicOmni;\n"
+        "    publishes Shadow;\n"
+        "    publishes UppercaseId;\n"
+        "}";
+    AstFile ast;
+    ParseContext ctx;
+    std::string error;
+    ASSERT_TRUE(parseAndValidate(src, ast, ctx, error)) << error;
+
+    const std::string dir = "/tmp/omni-idlc_test_codegen_key_names";
+    removeTree(dir);
+    ensureDir(dir);
+    CppCodeGen cpp_gen;
+    CCodeGen c_gen;
+    ASSERT_TRUE(cpp_gen.generate(ast, dir, "key_names", ctx));
+    ASSERT_TRUE(c_gen.generate(ast, dir, "key_names", ctx));
+
+    const std::string cpp_h = readFile(dir + "/key_names.h");
+    const std::string cpp_c = readFile(dir + "/key_names.cpp");
+    const std::string c_h = readFile(dir + "/key_names_c.h");
+    const std::string c_c = readFile(dir + "/key_names.c");
+    EXPECT_NE(cpp_h.find("::demo::runtime value;"), std::string::npos);
+    EXPECT_NE(cpp_h.find("std::uint32_t ID;"), std::string::npos);
+    EXPECT_NE(cpp_h.find("std::string instance_id;"), std::string::npos);
+    EXPECT_NE(c_h.find("const char* publisher_service;"), std::string::npos);
+    EXPECT_NE(c_h.find("const char* instance_id;"), std::string::npos);
+    EXPECT_NE(cpp_c.find("this->runtime()->publishTopicKey"), std::string::npos);
+    EXPECT_NE(cpp_c.find("publishTopicKey(\"Shadow\", ::demo::s_Shadow_topic_idl_hash, static_cast<uint64_t>(s_Shadow_topic_idl_hash)"),
+              std::string::npos);
+    EXPECT_NE(c_c.find("_omni_runtime"), std::string::npos);
+
+#if defined(OMNI_SOURCE_DIR) && defined(OMNI_TEST_CXX) && defined(OMNI_TEST_CC)
+    const std::string cpp_cmd = std::string(OMNI_TEST_CXX) +
+        " -std=c++11 -Wall -Wextra -Wpedantic -Werror -I \"" + OMNI_SOURCE_DIR +
+        "/include\" -I \"" + dir + "\" -c \"" + dir + "/key_names.cpp\" -o \"" + dir + "/key_names.o\"";
+    ASSERT_EQ(system(cpp_cmd.c_str()), 0) << cpp_cmd;
+    const std::string c_cmd = std::string(OMNI_TEST_CC) +
+        " -std=c11 -Wall -Wextra -Wpedantic -Werror -I \"" + OMNI_SOURCE_DIR +
+        "/include\" -I \"" + dir + "\" -c \"" + dir + "/key_names.c\" -o \"" + dir + "/key_names_c.o\"";
+    ASSERT_EQ(system(c_cmd.c_str()), 0) << c_cmd;
+#endif
+}
+
+TEST(IdlCompilerTest, TopicHashIncludesKeyModeAndKeyTypeButNotKeyName) {
+    const std::string unkeyed = "package demo; topic T { int32 x; }";
+    const std::string keyed32_a =
+        "package demo; topic T keyed by uint32 gun_id { int32 x; }";
+    const std::string keyed32_b =
+        "package demo; topic T keyed by uint32 slot { int32 x; }";
+    const std::string keyed64 =
+        "package demo; topic T keyed by uint64 gun_id { int32 x; }";
+
+    AstFile ast_unkeyed, ast_32a, ast_32b, ast_64;
+    ParseContext ctx_unkeyed, ctx_32a, ctx_32b, ctx_64;
+    std::string error;
+    ASSERT_TRUE(parseAndValidate(unkeyed, ast_unkeyed, ctx_unkeyed, error)) << error;
+    ASSERT_TRUE(parseAndValidate(keyed32_a, ast_32a, ctx_32a, error)) << error;
+    ASSERT_TRUE(parseAndValidate(keyed32_b, ast_32b, ctx_32b, error)) << error;
+    ASSERT_TRUE(parseAndValidate(keyed64, ast_64, ctx_64, error)) << error;
+
+    const uint32_t h_unkeyed = computeTopicHash(ast_unkeyed.topics[0], ast_unkeyed, ctx_unkeyed);
+    const uint32_t h_32a = computeTopicHash(ast_32a.topics[0], ast_32a, ctx_32a);
+    const uint32_t h_32b = computeTopicHash(ast_32b.topics[0], ast_32b, ctx_32b);
+    const uint32_t h_64 = computeTopicHash(ast_64.topics[0], ast_64, ctx_64);
+    EXPECT_NE(h_unkeyed, h_32a);
+    EXPECT_NE(h_unkeyed, h_64);
+    EXPECT_NE(h_32a, h_64);
+    EXPECT_EQ(h_32a, h_32b) << "key parameter name must not affect the topic hash";
+}
+
+TEST(IdlCompilerTest, CodegenKeyedAndUnkeyedTopicsCompile) {
+    const std::string src =
+        "package demo;\n"
+        "topic SensorSnapshot { int32 temperature_c; }\n"
+        "topic GunStatus keyed by uint32 gun_id { int32 power_w; }\n"
+        "topic DeviceStatus keyed by uint64 device_id { int32 online; }\n"
+        "service Charger {\n"
+        "    int32 Ping(int32 input);\n"
+        "    publishes GunStatus period 100;\n"
+        "    publishes SensorSnapshot;\n"
+        "    publishes DeviceStatus;\n"
+        "}";
+    AstFile ast;
+    ParseContext ctx;
+    std::string error;
+    ASSERT_TRUE(parseAndValidate(src, ast, ctx, error)) << error;
+
+    const std::string dir = "/tmp/omni-idlc_test_codegen_keyed_topics";
+    removeTree(dir);
+    ensureDir(dir);
+    CppCodeGen cpp_gen;
+    CCodeGen c_gen;
+    ASSERT_TRUE(cpp_gen.generate(ast, dir, "keyed", ctx));
+    ASSERT_TRUE(c_gen.generate(ast, dir, "keyed", ctx));
+
+    const std::string cpp_h = readFile(dir + "/keyed.h");
+    const std::string cpp_c = readFile(dir + "/keyed.cpp");
+    const std::string c_h = readFile(dir + "/keyed_c.h");
+    const std::string c_c = readFile(dir + "/keyed.c");
+
+    EXPECT_NE(cpp_h.find("std::uint32_t gun_id;"), std::string::npos);
+    EXPECT_NE(cpp_h.find("std::uint64_t device_id;"), std::string::npos);
+    EXPECT_NE(cpp_h.find("int PublishGunStatus(std::uint32_t gun_id, const GunStatus& value);"),
+              std::string::npos);
+    EXPECT_NE(cpp_h.find("int RemoveGunStatus(std::uint32_t gun_id);"), std::string::npos);
+    EXPECT_NE(cpp_h.find("int PublishSensorSnapshot(const SensorSnapshot& value);"),
+              std::string::npos);
+    EXPECT_NE(cpp_h.find("void SubscribeGunStatus(const GunStatusCallback& callback);"),
+              std::string::npos);
+    EXPECT_NE(cpp_c.find("static_cast<uint64_t>(gun_id)"), std::string::npos);
+    EXPECT_NE(cpp_c.find("static_cast<std::uint64_t>(update.key)"), std::string::npos);
+    EXPECT_EQ(cpp_h.find("WithSource"), std::string::npos);
+    EXPECT_EQ(cpp_h.find("TopicCallbackMode"), std::string::npos);
+
+    EXPECT_NE(c_h.find("typedef struct demo_GunStatusUpdate {"), std::string::npos);
+    EXPECT_NE(c_h.find("uint32_t gun_id;"), std::string::npos);
+    EXPECT_NE(c_h.find("uint64_t device_id;"), std::string::npos);
+    EXPECT_NE(c_h.find("int demo_Charger_publish_gun_status(omni_runtime_t* _omni_runtime, uint32_t _omni_key, const demo_GunStatus* _omni_value);"),
+              std::string::npos);
+    EXPECT_NE(c_h.find("int demo_Charger_remove_gun_status(omni_runtime_t* _omni_runtime, uint32_t _omni_key);"),
+              std::string::npos);
+    EXPECT_NE(c_h.find("int demo_Charger_publish_sensor_snapshot(omni_runtime_t* _omni_runtime, const demo_SensorSnapshot* _omni_value);"),
+              std::string::npos);
+    EXPECT_NE(c_c.find("omni_runtime_publish_topic_key(_omni_runtime, \"GunStatus\", demo_GunStatus_TOPIC_IDL_HASH"),
+              std::string::npos);
+    EXPECT_NE(c_c.find("omni_runtime_subscribe_topic_key_for_service(p->runtime, \"Charger\", \"GunStatus\""),
+              std::string::npos);
+    EXPECT_EQ(c_h.find("omni_topic_callback_mode_t"), std::string::npos);
+
+#if defined(OMNI_SOURCE_DIR) && defined(OMNI_TEST_CXX) && defined(OMNI_TEST_CC)
+    const std::string cpp_cmd = std::string(OMNI_TEST_CXX) +
+        " -std=c++11 -Wall -Wextra -Wpedantic -Werror -I \"" + OMNI_SOURCE_DIR +
+        "/include\" -I \"" + dir + "\" -c \"" + dir + "/keyed.cpp\" -o \"" + dir + "/keyed.o\"";
+    ASSERT_EQ(system(cpp_cmd.c_str()), 0) << cpp_cmd;
+    const std::string c_cmd = std::string(OMNI_TEST_CC) +
+        " -std=c11 -Wall -Wextra -Wpedantic -Werror -I \"" + OMNI_SOURCE_DIR +
+        "/include\" -I \"" + dir + "\" -c \"" + dir + "/keyed.c\" -o \"" + dir + "/keyed_c.o\"";
+    ASSERT_EQ(system(c_cmd.c_str()), 0) << c_cmd;
+#endif
 }
 
 // ============================================================

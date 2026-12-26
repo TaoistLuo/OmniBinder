@@ -1,0 +1,10 @@
+package keyedmi;
+
+topic GunStatus keyed by uint32 gun_id {
+    int32 power_w;
+}
+
+service Charger {
+    int32 Ping();
+    publishes GunStatus period 0;
+}

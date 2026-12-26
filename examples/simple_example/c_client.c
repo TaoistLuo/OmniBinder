@@ -19,9 +19,11 @@ static void runtime_entry(void* arg) {
     omni_runtime_start((omni_runtime_t*)arg);
 }
 
-static void on_update(const demo_Update* update, void* user_data) {
+static void on_update(const demo_UpdateUpdate* update, void* user_data) {
     (void)user_data;
-    printf("Update => value=%d text=%s\n", update->value, update->text);
+    if (update->flags & (OMNI_TOPIC_FLAG_RESET | OMNI_TOPIC_FLAG_SNAPSHOT_END
+                         | OMNI_TOPIC_FLAG_REMOVED)) return;
+    printf("Update => value=%d text=%s\n", update->value.value, update->value.text);
 }
 
 int main(int argc, char* argv[]) {
@@ -82,7 +84,7 @@ int main(int argc, char* argv[]) {
     printf("Echo => code=%d message=%s\n", output.code, output.message);
     common_Output_destroy(&output);
 
-    demo_ExampleService_proxy_subscribe_update(&proxy, OMNI_TOPIC_CALLBACK_ON_CHANGE, on_update, NULL);
+    demo_ExampleService_proxy_subscribe_update(&proxy, on_update, NULL);
     printf("waiting for Update...\n");
 
     while (g_running) {

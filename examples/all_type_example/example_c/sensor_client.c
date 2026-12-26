@@ -70,14 +70,20 @@ static void fill_bundle(demo_SensorArrayBundle* bundle) {
     samples[0].location = (char*)"bundle";
 }
 
-static void on_sensor_update(const demo_SensorUpdate* msg, void* user_data) {
+static void on_sensor_update(const demo_SensorUpdateUpdate* update, void* user_data) {
     (void)user_data;
+    if (update->flags & (OMNI_TOPIC_FLAG_RESET | OMNI_TOPIC_FLAG_SNAPSHOT_END
+                         | OMNI_TOPIC_FLAG_REMOVED)) return;
+    const demo_SensorUpdate* msg = &update->value;
     printf("[SensorUpdate] sensor_id=%d temp=%.2f humidity=%.2f\n",
            msg->data.sensor_id, msg->data.temperature, msg->data.humidity);
 }
 
-static void on_async_result(const demo_AsyncResultReady* msg, void* user_data) {
+static void on_async_result(const demo_AsyncResultReadyUpdate* update, void* user_data) {
     (void)user_data;
+    if (update->flags & (OMNI_TOPIC_FLAG_RESET | OMNI_TOPIC_FLAG_SNAPSHOT_END
+                         | OMNI_TOPIC_FLAG_REMOVED)) return;
+    const demo_AsyncResultReady* msg = &update->value;
     printf("[AsyncResultReady] request_id=%d tag=%s code=%d temp=%.2f\n",
            msg->result.request_id,
            msg->result.client_tag,
@@ -396,9 +402,9 @@ int main(int argc, char* argv[]) {
     common_StatusResponse_destroy(&resp);
 
     /* 订阅普通广播话题：这是客户端订阅服务发布的消息，不是向服务注册业务回调。 */
-    demo_SensorService_proxy_subscribe_sensor_update(&proxy, OMNI_TOPIC_CALLBACK_ON_CHANGE, on_sensor_update, NULL);
+    demo_SensorService_proxy_subscribe_sensor_update(&proxy, on_sensor_update, NULL);
     /* 订阅异步结果话题：服务端通过 topic 回推异步任务结果。 */
-    demo_SensorService_proxy_subscribe_async_result_ready(&proxy, OMNI_TOPIC_CALLBACK_ON_CHANGE, on_async_result, NULL);
+    demo_SensorService_proxy_subscribe_async_result_ready(&proxy, on_async_result, NULL);
     /* 数据面连接断开回调：感知已连接服务异常退出，不是向服务注册业务回调。 */
     demo_SensorService_proxy_on_service_died(&proxy, on_service_died, NULL);
 

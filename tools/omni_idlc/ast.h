@@ -173,7 +173,11 @@ struct UnionDef {
  */
 struct TopicDef {
     std::string name;
+    PrimitiveType key_type; // TYPE_VOID 表示无 key（隐式 key 0）
+    std::string key_name;
     std::vector<FieldDef> fields;
+
+    TopicDef() : key_type(TYPE_VOID) {}
 };
 
 /**

@@ -198,76 +198,67 @@ Proxy oneway 方法
 
 ```text
 runtime.publishTopic(topic_name, idl_hash, period_ms)
-  -> publishTopicInternal(topic_name, idl_hash, period_ms)
-     - 要求当前 runtime 至少已注册一个本地服务
-     - 使用第一个本地服务的 listen host/port/shm_config 构造 publisher ServiceInfo
-     - 向 SM 发送 MSG_PUBLISH_TOPIC(topic_name, ServiceInfo)
-     - SM handlePublishTopic(): TopicManager::registerPublisher()
-     - SM 回复 MSG_PUBLISH_TOPIC_REPLY
-     - 本地 TopicRuntime::rememberPublishedTopic(topic_name, topic_id, owner_service)
-     - 登记 TopicPublishState（epoch/period 与最新快照缓存）；应用 broadcast 时立即发送并重置周期定时器
+  -> publishTopicInternal(...)
+     - 要求至少已注册一个本地服务；用第一个本地服务的 host/port/shm_config 构造 publisher ServiceInfo
+     - 向 SM 发送 MSG_PUBLISH_TOPIC(topic_name, ServiceInfo, idl_hash)
+     - SM TopicManager::registerPublisher()；回复 MSG_PUBLISH_TOPIC_REPLY
+     - 本地 rememberPublishedTopic + ensureTopicPublish()
+       - 初始化 epoch、frame seq、version_seq、map<key,{value,version}>
+       - period > 0 时只创建一个固定重复 timer；Publish/Remove 永不重置它
 ```
 
-当前实现不再为普通 topic 单独创建隐藏 publisher listener；它复用本地已注册服务的数据面入口。
+生成的 Stub 在 `onStart()` 自动 `declarePublishedTopic`，服务注册/启动或 SM 重连恢复时执行上述流程。topic 数据只通过统一 keyed API 写入，不再存在单独 raw payload 缓存。
 
 ### 7.2 订阅者订阅 Topic
 
 ```text
-runtime.subscribeTopic(topic_name, mode, callback, on_err)
-  -> subscribeTopicInternal(topic_name, mode, callback, on_err)
-     - 向 SM 发送 MSG_SUBSCRIBE_TOPIC(topic_name)（无选择器，mode 0：仅按主题名）
-     - SM handleSubscribeTopic(): TopicManager::addSubscriber()
-     - 如果 publisher 已存在，SM 发送 MSG_TOPIC_PUBLISHER_NOTIFY 给订阅者
-     - runtime 收到 MSG_SUBSCRIBE_TOPIC_REPLY 后 TopicRuntime::rememberSubscription()
+runtime.subscribeTopicKey([selector,] topic_name, expected_idl_hash, callback, on_err)
+  -> subscribeTopicInternal(...)
+     - 向 SM 发送 MSG_SUBSCRIBE_TOPIC(topic_name[, selector])
+       selector 线格式：1=服务级(publisher_service)，2=实例级(+instance_id；host_id 仅是端点元数据)
+     - SM 为每个匹配的在线发布者实例推送 MSG_TOPIC_PUBLISHER_NOTIFY
+     - reply 中 publisher hash 与 expected_idl_hash 严格校验；不一致撤销订阅并返回 ERR_IDL_MISMATCH
+     - TopicRuntime::rememberSubscription(...): 保存 keyed callback、选择器、期望 hash
 ```
 
-按选择器订阅（服务级 / 实例级）走同一消息类型，但在 `topic_name` 后追加订阅选择器：
-
-```text
-runtime.subscribeTopic(selector, topic_name, expected_idl_hash, mode, on_msg, on_err)
-  -> subscribeSourceTopicInternal(selector, ...)
-     - 向 SM 发送 MSG_SUBSCRIBE_TOPIC(topic_name, selector)
-       选择器线格式 mode：1=服务级（publisher_service）/ 2=实例级（+ instance_id；host_id 字段兼容保留但不参与匹配）
-     - SM 按 (发布者服务名, 主题名) 与选择器匹配，为每个匹配的在线发布者实例各下发
-       一条 MSG_TOPIC_PUBLISHER_NOTIFY
-     - runtime 收到 reply 后 TopicRuntime::rememberSourceSubscription() + setSourceErrorCallback()
-```
-
-`MSG_SUBSCRIBE_TOPIC_REPLY` 中可能附带 publisher idl hash；runtime 会与订阅者期望哈希严格校验，不一致时撤销订阅并返回 `ERR_IDL_MISMATCH`。`subscribeTopic(topic_name, ...)` 是仅按主题名、匹配任意服务发布的该主题的订阅变体；`mode` 为回调模式 `EveryFrame / OnChange`（线协议选择器 mode 与回调模式为不同概念）。
+`MSG_TOPIC_SUBSCRIBE_BROADCAST` 绑定数据面后，publisher 的 `sendTopicSnapshot()` 递增帧 seq 并发送
+`RESET|SNAPSHOT` -> 每个当前 key 的 `SNAPSHOT`（保留原 per-key version）-> `SNAPSHOT_END`。
+空 key 表也发 reset + snapshot_end。
 
 ### 7.3 订阅者连接发布者
 
 ```text
-SM 推送 MSG_TOPIC_PUBLISHER_NOTIFY(topic_name, publisher ServiceInfo{name, host_id, instance_id}, idl_hash)
-  -> OmniRuntime::Impl::onSMMessage()
-  -> topic_runtime_.matchSubscriptions(topic, name, host_id, instance_id)  // 按选择器过滤
-  -> ensureTopicPublisherConnection(topic_name, pub_info)
-     - pub_name = pub_info.name 非空时复用真实服务名，否则用 "topic_pub_" + topic_name
-     - conn_key = makeServiceConnectionKey(pub_name, pub_info.instance_id)
-     - conn_mgr_->getOrCreateConnectionByKey(conn_key, pub_name, pub_info.host, pub_info.port, pub_info.host_id, pub_info.shm_config, pub_info.instance_id)
-     - 构造 MSG_SUBSCRIBE_BROADCAST(topic_id, topic_name)
-     - conn_mgr_->sendMessage(conn_key, sub_msg)，并把话题订阅与发布者实例信息绑定到该连接的 ReconnectConfig
+MSG_TOPIC_PUBLISHER_NOTIFY
+  -> setExpectedSubscriptionHash / matchSubscriptions
+  -> ensureTopicPublisherConnection(topic, publisher ServiceInfo)
+     - 构造 MSG_SUBSCRIBE_BROADCAST(topic_id, topic_name) 并发送到对应 publisher 连接
+     - 绑定订阅的 topic_id/topic_name 与发布者实例，供断线重连重放
 ```
 
-服务级订阅下同名的多个发布者实例各占一条独立连接（各自一个实例键），订阅方按连接区分来源实例。未匹配选择器的 `MSG_TOPIC_PUBLISHER_NOTIFY` 直接忽略，不建立连接。
+一个服务级订阅会为每个 publisher 实例建立独立连接；不同 publisher 来源的 key 表互不合并。
+publisher 收到 `MSG_SUBSCRIBE_BROADCAST` 后登记 TCP/SHM 订阅者，并立即向该订阅者发送初始快照。
 
-发布者收到 `MSG_SUBSCRIBE_BROADCAST` 后，由 `handleServiceClientMessage()` 的 subscribe 分支按 `IMessageConnection::isFramed()` 区分：
-
-- TCP 路径：`TopicRuntime::addTcpSubscriber(topic_id, client_id)`。
-- SHM 路径：`TopicRuntime::addShmSubscriberService(topic_id, service_name, client_id)`。
-
-### 7.4 发布者广播数据
+### 7.4 发布/删除/周期快照
 
 ```text
-生成 Stub 的 BroadcastXxx(data)
-  -> runtime.broadcast(topic_id, payload)
-  -> broadcastInternal(topic_id, payload)
-     - 构造 MSG_BROADCAST(topic_id, data_length, data)
-     - TCP 订阅者：按 client_id 找到 IMessageConnection，sendAll(timeout=0)；发送不完整视为连接损坏，走断开路径
-     - SHM 订阅者：按 service_name/client_id 找到 LocalServiceEntry 的客户端连接，走 IMessageConnection::send()（ring 满丢帧不断开）
+生成 Stub PublishX(key, value) / RemoveX(key)
+  -> runtime.publishTopicKey(...) / removeTopicKey(...)
+  -> publishTopicKeyInternal(..., removed)
+     - 更新 map[key]：新值或 tombstone 使该 key 的 version 递增；remove 不存在 key 为 no-op
+     - 分配新 frame seq；payload 为统一 TopicEnvelope{flags,epoch,key,version,size,value}
+     - 立即 sendBroadcastFrame() 给当前 TCP/SHM 订阅者；不触碰 period timer
+周期 timer 到期
+  -> onTopicPublishTimer(topic_name)
+     - 先拷贝完整 key 表 / epoch / 当前 seq，构造 reset、全部 snapshot、snapshot_end 帧
+     - 每帧发独立递增 frame seq；snapshot 每 key 保持原 version
 ```
 
-订阅者收到 `MSG_BROADCAST` 后，TCP 和 SHM 最终都进入 `dispatchBroadcastMessage()`：连接上登记了发布者实例信息（`ServiceState.info`）时以该身份调用 `TopicRuntime::dispatchFrom(publisher_service, host_id, instance_id, topic_id, data)`，按选择器过滤后进入用户注册的 `TopicCallback`（mode 0）或 `TopicSourceCallback`（携带来源 `host_id` / `instance_id`）。
+公开 `broadcast` 兼容入口已删除；所有业务发布统一走 `publishTopicKey`。内部诊断 topic 也使用同一模型（key=0）。
+
+订阅者收到 `MSG_BROADCAST` 后，`dispatchBroadcastMessage()` 先解码外层 topic_id/epoch/frame_seq，再
+解码统一 topic envelope，调用 `TopicRuntime::dispatchFrom(publisher_service, update, frame_seq, value)`。
+TopicRuntime 按选择器过滤来源、按 frame seq/epoch 去重，然后调用 `TopicKeyedCallback(update,value)`。
+生成 Proxy 再解码 value、映射 key 类型，并按 `(publisher_service, instance_id)` 来源内 per-key version 过滤旧/重复 delta。`reset` 只清该来源基线。
 
 ---
 
