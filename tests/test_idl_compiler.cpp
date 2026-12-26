@@ -2439,8 +2439,8 @@ TEST(IdlCompilerTest, ParserAcceptsQualifiedUnionTags) {
 
 TEST(IdlCompilerTest, SemanticRejectsCEnumConstantNameCollisions) {
     const char* cases[] = {
-        "package demo; enum A_B : uint8 { C = 0 } enum A : uint8 { B_C = 1 }",
-        "package demo; enum Mode : uint8 { A = 0 } enum MODE : uint8 { A = 1 }"
+        "package demo; enum A_B : uint8 { C = 0 } enum A : uint8 { ZERO = 0, B_C = 1 }",
+        "package demo; enum Mode : uint8 { A = 0 } enum MODE : uint8 { ZERO = 0, A = 1 }"
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         AstFile ast;
@@ -2658,7 +2658,9 @@ TEST(IdlCompilerTest, CodegenCppAndCEnumUnionPatterns) {
     EXPECT_NE(cpp_h.find("Payload(const Payload& other);"), std::string::npos);
     EXPECT_NE(cpp_h.find("Payload(Payload&& other) noexcept;"), std::string::npos);
     EXPECT_NE(cpp_h.find("Payload& operator=(const Payload& other);"), std::string::npos);
-    EXPECT_NE(cpp_h.find("void set_text(const std::string& value);"), std::string::npos);
+    EXPECT_NE(cpp_h.find("void set_text(std::string value);"), std::string::npos);
+    EXPECT_NE(cpp_h.find("std::string& emplace_text();"), std::string::npos);
+    EXPECT_EQ(cpp_h.find("std::string& text();"), std::string::npos);
     EXPECT_NE(cpp_h.find("bool is_code() const noexcept"), std::string::npos);
     EXPECT_NE(cpp_h.find("bool serialize(omnibinder::Buffer& buf) const;"), std::string::npos);
     EXPECT_NE(cpp_h.find("bool deserialize(omnibinder::Buffer& buf);"), std::string::npos);
@@ -2667,8 +2669,8 @@ TEST(IdlCompilerTest, CodegenCppAndCEnumUnionPatterns) {
     EXPECT_NE(cpp_c.find("Payload::Payload(const Payload& other)"), std::string::npos);
     EXPECT_NE(cpp_c.find("Payload::Payload(Payload&& other) noexcept"), std::string::npos);
     EXPECT_NE(cpp_c.find("destroy_at<std::string>(&storage_)"), std::string::npos);
-    EXPECT_NE(cpp_c.find("std::string tmp(value);"), std::string::npos);
-    EXPECT_NE(cpp_c.find("new (&storage_) std::string(std::move(tmp));"), std::string::npos);
+    EXPECT_NE(cpp_c.find("std::string& Payload::emplace_text()"), std::string::npos);
+    EXPECT_NE(cpp_c.find("new (&storage_) std::string(std::move(value));"), std::string::npos);
     EXPECT_NE(cpp_c.find("const size_t start = buf.writePosition();"), std::string::npos);
     EXPECT_NE(cpp_c.find("buf.setWritePosition(start); return false;"), std::string::npos);
     EXPECT_NE(cpp_c.find("if (!buf.writeUint8(static_cast<std::uint8_t>(mode)))"), std::string::npos);
@@ -2694,14 +2696,22 @@ TEST(IdlCompilerTest, CodegenCppAndCEnumUnionPatterns) {
               std::string::npos);
     EXPECT_NE(c_h.find("const char* demo_Payload_tag_name(const demo_Payload* self);"),
               std::string::npos);
+    EXPECT_NE(c_h.find("int demo_SensorData_copy(demo_SensorData* self, const demo_SensorData* other);"),
+              std::string::npos);
+    EXPECT_NE(c_h.find("int demo_Payload_copy(demo_Payload* self, const demo_Payload* other);"),
+              std::string::npos);
     EXPECT_LT(c_h.find("typedef struct demo_Payload {"), c_h.find("typedef struct demo_Outer {"));
     EXPECT_NE(c_c.find("omni_strdup(value)"), std::string::npos);
     EXPECT_NE(c_c.find("omni_buffer_mark_error(buf, OMNI_ERR_SERIALIZE)"), std::string::npos);
     EXPECT_NE(c_c.find("demo_Payload_set_text"), std::string::npos);
     EXPECT_NE(c_c.find("case DEMO_PAYLOADTAG_PAYLOAD_DATA:"), std::string::npos);
-    // 纯标量/enum 的 struct 分支使用栈上值拷贝快路径，不创建临时 Buffer
-    EXPECT_NE(c_c.find("tmp = *value;"), std::string::npos);
+    // 复合分支 setter 直接调用生成的 _copy，不依赖临时 Buffer/序列化。
+    EXPECT_NE(c_c.find("demo_SensorData_copy(&tmp, value)"), std::string::npos);
     EXPECT_NE(c_c.find("self->value.data = tmp;"), std::string::npos);
+    EXPECT_NE(c_c.find("int demo_SensorData_copy(demo_SensorData* self, const demo_SensorData* other)"),
+              std::string::npos);
+    EXPECT_NE(c_c.find("*self = *other;"), std::string::npos);
+    EXPECT_NE(c_c.find("omni_buffer_set_write_position(buf, start);"), std::string::npos);
 }
 
 TEST(IdlCompilerTest, CodegenCppTagNamedTypesCompile) {

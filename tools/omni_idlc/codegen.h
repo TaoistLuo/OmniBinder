@@ -36,6 +36,7 @@
 
 #include "ast.h"
 #include "parser.h"
+#include "naming.h"
 #include <string>
 #include <sstream>
 #include <ostream>
@@ -43,18 +44,6 @@
 #include <cctype>
 
 namespace omnic {
-
-/* @brief 把文件基名转成合法的 C 标识符片段（非字母数字一律替换为下划线并大写）
- * @note  用于生成头文件 include guard：仅替换 '.' 会让含 '-' 等字符的基名
- *        （如 sensor-a.bidl）产出非法 guard 宏，多个头文件可能折叠成同一宏而互相吞并 */
-inline std::string sanitizeIdentifierPrefix(const std::string& name) {
-    std::string out = name;
-    for (size_t i = 0; i < out.size(); ++i) {
-        unsigned char c = static_cast<unsigned char>(out[i]);
-        out[i] = static_cast<char>(std::isalnum(c) ? std::toupper(c) : '_');
-    }
-    return out;
-}
 
 /* @brief FNV-1a 32 位哈希
  * @param[in] str 输入字符串
@@ -269,14 +258,6 @@ inline const UnionDef* findUnionDef(const AstFile& owner, const ParseContext& co
         if (ast->unions[i].name == name) return &ast->unions[i];
     }
     return NULL;
-}
-
-/* @brief 生成 C 枚举常量名：<PKG>_<ENUM>_<VALUE>（三段均大写） */
-inline std::string cEnumConstantName(const std::string& pkg, const std::string& enum_name,
-                                     const std::string& value_name) {
-    return sanitizeIdentifierPrefix(pkg) + "_" +
-           sanitizeIdentifierPrefix(enum_name) + "_" +
-           sanitizeIdentifierPrefix(value_name);
 }
 
 /* @brief 值类型定义顺序（struct/topic/union 混合拓扑序，用于 C/C++ 头文件生成） */

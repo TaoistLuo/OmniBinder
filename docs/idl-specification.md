@@ -324,8 +324,11 @@ void demo_SensorData_init(demo_SensorData* self);
 /* 释放动态分配的内存 */
 void demo_SensorData_destroy(demo_SensorData* self);
 
-/* 序列化（返回值通过 out 参数/缓冲区传递） */
-void demo_SensorData_serialize(const demo_SensorData* self,
+/* 深拷贝：目标自行清理并接管新值，失败时清理为目标初始化态 */
+int demo_SensorData_copy(demo_SensorData* self, const demo_SensorData* other);
+
+/* 序列化：1 成功/0 失败；失败回滚写游标到调用前位置 */
+int demo_SensorData_serialize(const demo_SensorData* self,
     omni_buffer_t* buf);
 
 /* 反序列化 */
@@ -598,7 +601,7 @@ int demo_SensorService_proxy_subscribe_sensor_update(
 - `publishes` 必须引用该 service 所在包中真实存在的 topic，不能引用 struct/service
 - 禁止按值递归环（struct/topic/union 之间，包括跨包限定类型）；`array<T>` 是容器边，不构成按值环
 - 合法的前向 struct 依赖会在生成前按依赖顺序排列
-- enum 至少一个值，值名/数值唯一，值必须是合法且非关键字标识符；自动递增必须落在底层类型范围内；负数只允许有符号底层类型
+- enum 至少一个值，必须包含数值为 0 的成员（默认初始化值）；值名/数值唯一，值必须是合法且非关键字标识符；自动递增必须落在底层类型范围内；负数只允许有符号底层类型
 - 同一编译调用加载的全部包中，生成的 C 枚举常量名（`<PKG>_<ENUM>_<VALUE>` 大写拼接）必须唯一；若两个枚举/值因下划线或大小写折叠产生同名常量，idlc 在生成前报出冲突双方，而不是产出无法编译的 C 头文件
 - union 必须显式绑定已存在的 enum，且该 enum 必须有值 0 成员；至少一个分支，分支名唯一；每个 tag 必须是绑定 enum 的成员（支持 `MEMBER`、`Enum.MEMBER`、`pkg.Enum.MEMBER`/`pkg.MEMBER`，限定前缀必须指向绑定 enum；数字字面量报错），tag 值非 0 且 union 内唯一
 - union 分支不能是 void 或 service；绑定 enum、分支类型和引用它们的同包/跨包声明都必须位于当前文件的 import 闭包内
@@ -838,6 +841,7 @@ enum Mode : uint8 {   // 底层类型可省略，默认 int32
 
 - 底层类型只支持 `int8`、`uint8`、`int16`、`uint16`、`int32`、`uint32`，省略时为 `int32`。
 - 至少一个值；值名必须是合法且非语言关键字的标识符，且在本 enum 内唯一；数值在 enum 内唯一。
+- 必须包含数值为 `0` 的成员，用于默认构造/`memset` 默认值。
 - 显式值支持负整数字面量，但只有有符号底层类型允许负数；自动递增在底层类型范围内溢出时报错。
 - `enum` 是顶层类型；可选的结尾 `;` 可有可无。文件内/跨包/同包多文件可见性与 import 规则与 struct 相同。
 - wire 仅按底层整数宽度读写；反序列化不校验枚举值范围，未知数值按底层整数原样保留。
@@ -864,7 +868,7 @@ C 常量处于全局标识符空间。idlc 会在所有已加载包（含多输�
 
 enum 可作 struct/topic 字段、`array<enum>` 元素（含嵌套数组）、方法参数和返回值。C++ 中 enum 按值传递，C 中为整数标量。`array<enum>` 的 C 数组结构体元素是 enum typedef，序列化按底层整数宽度。
 
-enum 字段/union 枚举分支的默认值取该 enum **第一个声明成员的值**（不再固定 `static_cast<Enum>(0)`，因此无 0 值成员的 enum 也不会默认落入未声明数值）。C++ 构造函数、union 激活/const 未激活默认值按此生成；C 的 `_init` 对当前层 enum 字段赋首值，并递归调用嵌套 struct/topic/union 的 `_init` 使内部 enum 字段得到同样默认值。反序列化仍按 wire 数值覆盖默认值并保留未知数值。
+每个 enum 必须声明值 `0` 的成员，因此默认构造/`memset` 清零后的 enum 字段与 union `emplace_*` 始终是合法枚举值，不依赖声明顺序，也不需要额外的首值元数据；C 的 `_init` 保持简单 memset。反序列化仍按 wire 数值覆盖默认值并保留未知数值（未知数值按底层宽度保留，不在反序列化期校验范围）。
 
 ### 12.3 union 语法与语义
 
@@ -917,24 +921,24 @@ public:
     Payload& operator=(Payload&&) noexcept;
     ~Payload();
     void clear();
-    Tag tag() const;
+    ::demo::PayloadTag tag() const;
 
     bool is_code() const noexcept;
     int32_t* get_code() noexcept;               // 受检访问：未激活返回 nullptr，不修改对象
     const int32_t* get_code() const noexcept;
-    int32_t& code();                            // 未激活时 clear + 默认构造并激活
-    const int32_t& code() const;                // 未激活返回静态默认值，不修改对象
-    void set_code(const int32_t& value);        // 先临时拷贝再清理旧分支并 move 激活（自别名安全）
+    int32_t& emplace_code();                    // 显式清空并默认构造激活分支，返回引用
+    void set_code(int32_t value);               // 按值传参后 clear + move 构造（自别名安全）
 
-    // 每个分支同理生成 is_<name>/get_<name>/<name>()/set_<name>
+    // 每个分支同理生成 is_<name>/get_<name>/emplace_<name>/set_<name>
     bool serialize(omnibinder::Buffer& buf) const;
     bool deserialize(omnibinder::Buffer& buf);
 };
 ```
 
 - 拷贝/移动构造与赋值按当前 tag 复制/移动活跃分支；析构/`clear()` 只析构活跃分支并将 tag 置 0。
-- 推荐读取分支时先 `get_<name>()`（不激活，未激活返回 `nullptr`），避免在非 const 对象上误用 `<name>()` 静默 clear 并激活另一个分支；enum 分支默认激活值/未激活 const 默认值取 enum 首个成员值。
-- setter 自别名（如 `p.set_text(p.text())`）安全：先在栈上构造 `T tmp(value)`，再 `clear()` 并用 move 构造写入 storage。`serialize` 失败时恢复调用前的缓冲写游标（`setWritePosition(start)`），对象 tag 不变。
+- 读取分支只用 `get_<name>()`（不激活，未激活返回 `nullptr`），不再生成会静默激活或返回共享静态默认值的隐式 `<name>()` 访问器；调用方应始终结合 `tag()`/`is_<name>()` 或判空后再解引用。
+- 需要激活默认分支时显式调用 `emplace_<name>()`（enum 分支默认值 0 对应其 0 值成员）；已有值时用 `set_<name>(T value)`。setter 按值接收参数后在函数体内 `clear()` 并 `std::move` 构造到 storage，因此 `p.set_text(*p.get_text())` 等自别名调用安全，且右值调用可直接移动。
+- `get_<name>()` 返回存储内部指针，`clear()`/`set_*`/`emplace_*`/赋值/析构后失效，不得跨这些操作保存。`serialize` 失败时恢复调用前的缓冲写游标（`setWritePosition(start)`），对象 tag 不变。
 - `std::vector<Payload>` 可默认构造/拷贝/移动，`array<union>` 直接生成 `std::vector<Payload>`；struct/union 递归字段使用 `.serialize/.deserialize`，enum 使用底层整数 `writeUint8/tryReadUint8` 等。
 - 方法参数/返回值、topic 字段中的 union 与普通 struct 一样生成；失败返回 `ERR_SERIALIZE` / `ERR_DESERIALIZE`。
 
@@ -959,8 +963,9 @@ typedef struct demo_Payload {
 分支 C 成员：primitive/enum 直接字段；string `char*`；bytes `struct { uint8_t* data; uint32_t len; } <name>;`；struct/topic/union 对应生成类型（按值）；`array<T>` 对应生成的数组结构体类型。生成的函数（`<pkg>_<Union>` 前缀）：
 
 ```c
-void demo_Payload_init(demo_Payload* self);                 // 清零，tag=0；enum 字段首值/嵌套类型默认值
+void demo_Payload_init(demo_Payload* self);                 // 清零，tag=0；enum 字段默认值 0
 void demo_Payload_destroy(demo_Payload* self);              // 按当前 tag 释放
+int  demo_Payload_copy(demo_Payload* self, const demo_Payload* other); // 深拷贝，1/0
 void demo_Payload_clear(demo_Payload* self);                // 按当前 tag 释放并将 tag 置 0
 int  demo_Payload_is_code(const demo_Payload* self);
 void demo_Payload_set_code(demo_Payload* self, int32_t value);
@@ -973,11 +978,12 @@ int  demo_Payload_serialize(const demo_Payload* self, omni_buffer_t* buf);
 int  demo_Payload_deserialize(demo_Payload* self, omni_buffer_t* buf);
 ```
 
-- setter 先在临时对象中完成拷贝，再清理旧分支并接管新值；string 用 `omni_strdup`，bytes 用 `omni_malloc+memcpy`，struct/topic/union/array 通过 serialize+deserialize 做深拷贝；分配/拷贝失败时不清空旧分支（无旧分支则保持 Unset），且支持 `set_text(p.value.text)` 等自别名调用。由纯标量/enum 及普通嵌套 struct/topic 组成、不含 string/bytes/array/union 的分支使用栈上值拷贝快路径，不创建临时 Buffer；动态分支仍走通用深拷贝路径。
+- C 生成的每个 struct/topic/union/array 都有 `int <Type>_copy(<Type>* self, const <Type>* other)`：返回值 1/0；`self == other` 直接返回 1；非自拷贝时先销毁并初始化 `self`，再逐字段深拷贝 string（`omni_strdup`）、bytes（`omni_malloc+memcpy`）、array/嵌套 struct/topic/union（递归调用各自 `_copy`）；失败清理回初始化态并返回 0。指针为空返回 0。纯标量/enum 及普通嵌套 struct/topic 的 `_copy` 退化为普通结构体赋值。
+- union setter 统一先在独立临时对象上 `_init` + `_copy` 完成深拷贝（源为自别名时也安全），成功后清理旧分支并接管临时对象；**不再**为复合分支创建临时 Buffer 或借 serialize/deserialize 做拷贝。失败保持旧分支不变。`string`/`bytes` setter 同样先完成分配拷贝再清理旧分支。
 - `destroy`/`clear`/反序列化失败按当前 tag 只销毁活跃分支；bytes 释放 `value.<name>.data`，array 调用对应 `*_destroy`，struct/topic/union 调用对应 `_destroy`。
 - `tag_name` 对绑定 enum 的已知值返回枚举成员名字符串（含 0 值 Unset 成员），未知 tag 返回 `"UNKNOWN"`。
 - C 生成的所有 `*_serialize`（struct/topic/union/array）统一返回 `int`（1 成功，0 失败），与 C++ 的 `bool serialize` 语义对应；`*_deserialize` 也返回 `int`（1/0）。C 代码生成不依赖 C++，使用 `<stdint.h>`/omnibinder C 运行时。
-- C 序列化函数在每一层检查嵌套 struct/topic/union/array 的返回值，并在结束前用 `omni_buffer_write_ok(buf)` 检查底层写入是否有效；union 每个分支写完后还检查 `omni_buffer_error(buf)`，使未知 tag、内嵌 union 失败和缓冲写入失败均传播为 0。生成代码的 setter、Stub/Proxy 参数与返回值、广播辅助函数都会检查这些返回值并返回 `OMNI_ERR_SERIALIZE` 或保持旧分支不变。成功路径不会清除缓冲中已有的错误状态，因此调用方应在新建/清空缓冲后序列化，或先处理已有错误。
+- C 序列化函数在每一层检查嵌套 struct/topic/union/array 的返回值，并在结束前用 `omni_buffer_write_ok(buf)` 检查底层写入是否有效；union 每个分支写完后还检查 `omni_buffer_error(buf)`，使未知 tag、内嵌 union 失败和缓冲写入失败均传播为 0。所有生成的 C `*_serialize` 在入口记录 `start = omni_buffer_write_position(buf)`，任一失败路径在返回 0 前调用 `omni_buffer_set_write_position(buf, start)` 回滚已追加字节，不破坏调用前的缓冲前缀（错误标记仍保留供检查）。生成代码的 setter、Stub/Proxy 参数与返回值、广播辅助函数都会检查这些返回值并返回 `OMNI_ERR_SERIALIZE` 或保持旧分支不变。成功路径不会清除缓冲中已有的错误状态，因此调用方应在新建/清空缓冲后序列化，或先处理已有错误。
 
 ### 12.7 omni-cli JSON 与工具链支持
 

@@ -17,10 +17,10 @@ OmniBinder 版本变更记录。版本号遵循语义化版本；协议版本独
 - `omnic_generate()` 在 CMake 配置期按 `package` 分组，同包多文件只调用一次生成器；要求 `FILES` 显式列出所有包文件，避免依赖隐式生成。
 - 新增多文件同包解析、校验、代码生成、可执行程序与下游 CMake 构建测试。
 - **IDL 新增 `enum` 与 tagged union**：enum 支持可选底层整数类型（默认 int32，支持 int8～uint32）、显式/自动递增值、负数与范围校验；union 必须绑定含 0 值成员的 enum，分支覆盖所有值类型（含数组、struct/topic、嵌套 union），提供按值环/重复/非法 tag 等语义校验与跨文件 import 可见性检查。
-- **生成 C++11 RAII union 与 C tagged union 完整 API**：C++ 使用 `std::aligned_storage`/placement new 管理活跃分支，生成拷贝/移动/析构、`clear/tag/is_*/set_*`、`serialize/deserialize`；C 生成 `pkg_Union_init/destroy/clear/is_*/set_*/tag_name/serialize/deserialize` 与 enum 整数 typedef/常量，支持 `array<enum>`、`array<union>` 与 union 嵌套。C 生成的 struct/topic/union/array `*_serialize` 统一返回 int（1/0），逐层传播嵌套失败，并通过新增的 `omni_buffer_write_ok()` 检测底层写入失败；setter 先深拷贝再替换旧分支（自别名安全）。
+- **生成 C++11 RAII union 与 C tagged union 完整 API**：C++ 使用 `std::aligned_storage`/placement new 管理活跃分支，生成拷贝/移动/析构、`clear/tag/is_*/get_*/emplace_*/set_*`、`serialize/deserialize`；C 生成 `pkg_Union_init/destroy/copy/clear/is_*/set_*/tag_name/serialize/deserialize` 与 enum 整数 typedef/常量，支持 `array<enum>`、`array<union>` 与 union 嵌套。C 生成的 struct/topic/union/array 均生成 `*_copy` 深拷贝，`*_serialize` 统一返回 int（1/0），逐层传播嵌套失败，并通过 `omni_buffer_write_ok()` 检测底层写入失败；setter 先深拷贝再替换旧分支（自别名安全）。
 - **omni-cli JSON/工具链支持 enum/union**：enum 接受名称或整数、已知值输出名称/未知值保留数字；union JSON 为单键对象或 `{}`（Unset），多键/未知分支报错；`type_resolver`、`type_codec`、`pre-code`、`sub`/`watch` 解析路径同步支持。枚举 type hash 不含值列表，union hash 包含绑定 enum 与分支签名。
-- **enum/union 打磨与边界修复**：C++ union 改用全限定枚举类型，修复 enum 或 union 命名为 `Tag` 时生成的代码无法编译；新增 `get_<branch>()` 受检指针访问器（未激活返回 `nullptr`，不修改对象）；enum 默认构造/C `_init` 改用首个声明成员的值（含嵌套 struct/topic/union 递归默认值）；union tag 支持 `MEMBER`、`Enum.MEMBER`、`pkg.Enum.MEMBER`/`pkg.MEMBER` 限定形式并校验限定前缀；idlc 检测 C 枚举常量名跨声明/大小写折叠碰撞并给出双方来源。
-- **C union 纯数据分支 setter 快路径**：struct/topic 分支若只含标量/enum 与普通嵌套 struct/topic（不递归包含 string/bytes/array/union），setter 使用栈上临时值拷贝完成自别名安全赋值，避免创建临时 Buffer 和走完整序列化/反序列化；动态分支保持原有深拷贝路径与失败保留语义。
+- **enum/union 打磨与边界修复**：C++ union 改用全限定枚举类型，修复 enum 或 union 命名为 `Tag` 时生成的代码无法编译；C++ union API 清理为 `get_<branch>()` 受检指针、`emplace_<branch>()` 显式默认激活、按值 `set_<branch>(T)` 移动接管，移除隐式激活与返回共享静态默认值的旧访问器；每个 enum 必须声明值 0 成员，默认构造与 C `memset _init` 始终得到合法枚举值且不依赖声明顺序；union tag 支持 `MEMBER`、`Enum.MEMBER`、`pkg.Enum.MEMBER`/`pkg.MEMBER` 限定形式并校验限定前缀；idlc 检测 C 枚举常量名跨声明/大小写折叠碰撞并给出双方来源。
+- **C 深拷贝引擎与事务化序列化**：所有生成 C 复合类型统一生成 `int *_copy(dst, src)`，逐字段分配/复制并失败清理；union 复合分支 setter 统一使用临时对象 `_init + _copy`，移除临时 Buffer 和 serialize/deserialize 拷贝路径，纯标量/enum/普通 struct/topic 退化为普通赋值。C 生成 `*_serialize` 失败时通过新增 `omni_buffer_write_position()`/`omni_buffer_set_write_position()` 回滚写游标，保持调用前缓冲前缀。
 
 ### 验证
 

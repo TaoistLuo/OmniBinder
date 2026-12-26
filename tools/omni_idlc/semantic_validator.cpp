@@ -1,5 +1,5 @@
 #include "semantic_validator.h"
-#include "codegen.h"
+#include "naming.h"
 
 #include <algorithm>
 #include <cctype>
@@ -72,10 +72,9 @@ enum DeclarationKind { DECL_STRUCT, DECL_TOPIC, DECL_SERVICE, DECL_ENUM, DECL_UN
 struct DeclarationInfo {
     DeclarationKind kind;
     PrimitiveType   enum_underlying;
-    int64_t         enum_first_value;
-    DeclarationInfo() : kind(DECL_STRUCT), enum_underlying(TYPE_INT32), enum_first_value(0) {}
-    DeclarationInfo(DeclarationKind k, PrimitiveType u = TYPE_INT32, int64_t first = 0)
-        : kind(k), enum_underlying(u), enum_first_value(first) {}
+    DeclarationInfo() : kind(DECL_STRUCT), enum_underlying(TYPE_INT32) {}
+    DeclarationInfo(DeclarationKind k, PrimitiveType u = TYPE_INT32)
+        : kind(k), enum_underlying(u) {}
 };
 typedef std::map<std::string, DeclarationInfo> DeclarationMap;
 
@@ -119,15 +118,14 @@ std::string qualifiedName(const AstFile& ast, const TypeRef& type) {
 
 bool addDeclaration(const AstFile& ast, const std::string& name,
                     DeclarationKind kind, DeclarationMap& declarations,
-                    std::string& error, PrimitiveType enum_underlying = TYPE_INT32,
-                    int64_t enum_first_value = 0) {
+                    std::string& error, PrimitiveType enum_underlying = TYPE_INT32) {
     if (isLanguageKeyword(name)) {
         error = "declaration name '" + ast.package_name + "." + name + "' is a language keyword";
         return false;
     }
     const std::string qualified = ast.package_name + "." + name;
     if (!declarations.insert(std::make_pair(
-            qualified, DeclarationInfo(kind, enum_underlying, enum_first_value))).second) {
+            qualified, DeclarationInfo(kind, enum_underlying))).second) {
         error = "duplicate declaration '" + qualified + "'";
         return false;
     }
@@ -140,9 +138,7 @@ bool collectDeclarations(const AstFile& ast, DeclarationMap& declarations,
         if (!addDeclaration(ast, ast.structs[i].name, DECL_STRUCT, declarations, error)) return false;
     for (size_t i = 0; i < ast.enums.size(); ++i)
         if (!addDeclaration(ast, ast.enums[i].name, DECL_ENUM, declarations, error,
-                            ast.enums[i].underlying,
-                            ast.enums[i].values.empty() ? 0
-                                : ast.enums[i].values[0].value)) return false;
+                            ast.enums[i].underlying)) return false;
     for (size_t i = 0; i < ast.unions.size(); ++i)
         if (!addDeclaration(ast, ast.unions[i].name, DECL_UNION, declarations, error)) return false;
     for (size_t i = 0; i < ast.topics.size(); ++i)
@@ -233,6 +229,7 @@ static bool validateEnumDef(const AstFile& ast, const EnumDef& def, std::string&
     enumRange(def.underlying, min_value, max_value);
     std::set<std::string> names;
     std::set<int64_t> values;
+    bool has_zero = false;
     for (size_t i = 0; i < def.values.size(); ++i) {
         const EnumValueDef& value = def.values[i];
         if (!isValidIdentifier(value.name) || isLanguageKeyword(value.name)) {
@@ -259,6 +256,11 @@ static bool validateEnumDef(const AstFile& ast, const EnumDef& def, std::string&
             error = buf;
             return false;
         }
+        if (value.value == 0) has_zero = true;
+    }
+    if (!has_zero) {
+        error = owner + " has no value 0 member for default initialization";
+        return false;
     }
     return true;
 }
@@ -331,15 +333,6 @@ static bool validateUnionDef(AstFile& ast, UnionDef& def,
     def.tag_enum.custom_kind = CUSTOM_ENUM;
     def.tag_enum.enum_underlying = tag_enum->underlying;
 
-    bool has_zero = false;
-    for (size_t i = 0; i < tag_enum->values.size(); ++i) {
-        if (tag_enum->values[i].value == 0) has_zero = true;
-    }
-    if (!has_zero) {
-        error = owner + " bound enum '" + tag_qualified +
-                "' has no value 0 member reserved for Unset";
-        return false;
-    }
     if (def.branches.empty()) {
         error = owner + " must declare at least one branch";
         return false;
@@ -446,7 +439,6 @@ bool validateValueType(const AstFile& ast, TypeRef& type,
     type.custom_kind = declarationToCustomKind(kind);
     if (kind == DECL_ENUM) {
         type.enum_underlying = found->second.enum_underlying;
-        type.enum_first_value = found->second.enum_first_value;
     }
     return true;
 }

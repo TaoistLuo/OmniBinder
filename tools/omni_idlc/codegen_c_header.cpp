@@ -21,6 +21,7 @@ static void emitArrayTypeDeclaration(std::ostream& os, const TypeRef& type,
     os << "} " << type_name << ";\n\n";
     os << "void " << type_name << "_init(" << type_name << "* self);\n";
     os << "void " << type_name << "_destroy(" << type_name << "* self);\n";
+    os << "int " << type_name << "_copy(" << type_name << "* self, const " << type_name << "* other);\n";
     os << "int " << type_name << "_serialize(const " << type_name << "* self, omni_buffer_t* buf);\n";
     os << "int " << type_name << "_deserialize(" << type_name << "* self, omni_buffer_t* buf);\n\n";
 }
@@ -247,6 +248,7 @@ void CCodeGen::genUnion(const UnionDef& u, const AstFile& ast, std::ostream& os)
 
     os << "void " << tname << "_init(" << tname << "* self);\n";
     os << "void " << tname << "_destroy(" << tname << "* self);\n";
+    os << "int " << tname << "_copy(" << tname << "* self, const " << tname << "* other);\n";
     os << "void " << tname << "_clear(" << tname << "* self);\n";
     for (size_t i = 0; i < u.branches.size(); ++i) {
         const UnionBranchDef& branch = u.branches[i];
@@ -277,6 +279,7 @@ void CCodeGen::genStruct(const StructDef& s, std::ostream& os) {
 
     os << "void " << tname << "_init(" << tname << "* self);\n";
     os << "void " << tname << "_destroy(" << tname << "* self);\n";
+    os << "int " << tname << "_copy(" << tname << "* self, const " << tname << "* other);\n";
     os << "int " << tname << "_serialize(const " << tname << "* self, omni_buffer_t* buf);\n";
     os << "int " << tname << "_deserialize(" << tname << "* self, omni_buffer_t* buf);\n\n";
 }
@@ -290,6 +293,7 @@ void CCodeGen::genTopic(const TopicDef& t, std::ostream& os) {
 
     os << "void " << tname << "_init(" << tname << "* self);\n";
     os << "void " << tname << "_destroy(" << tname << "* self);\n";
+    os << "int " << tname << "_copy(" << tname << "* self, const " << tname << "* other);\n";
     os << "int " << tname << "_serialize(const " << tname << "* self, omni_buffer_t* buf);\n";
     os << "int " << tname << "_deserialize(" << tname << "* self, omni_buffer_t* buf);\n\n";
 }

@@ -70,11 +70,6 @@ static bool isCppEnum(const TypeRef& type) {
     return type.primitive == TYPE_CUSTOM && type.custom_kind == CUSTOM_ENUM;
 }
 
-static std::string cppEnumFirstValueExpr(const TypeRef& type) {
-    return "static_cast<" + cppTypeName(type) + ">(" +
-           std::to_string(type.enum_first_value) + ")";
-}
-
 static std::string cppPrimitiveTypeName(PrimitiveType p) {
     switch (p) {
     case TYPE_BOOL:    return "bool";
@@ -327,7 +322,7 @@ void CppCodeGen::emitStructCtorAndDecls(const std::string& type_name,
             os << (first ? " : " : ", ") << fields[i].name << "(";
             if (fields[i].type.primitive == TYPE_CUSTOM &&
                 fields[i].type.custom_kind == CUSTOM_ENUM) {
-                os << cppEnumFirstValueExpr(fields[i].type);
+                os << "static_cast<" << cppTypeName(fields[i].type) << ">(0)";
             } else {
                 os << "0";
             }
@@ -400,9 +395,8 @@ void CppCodeGen::genUnion(const UnionDef& u, const AstFile& /*ast*/, std::ostrea
         os << "    const " << type_name << "* get_" << branch.name
            << "() const noexcept { return tag_ == " << tag_type << "::" << branch.tag_member
            << " ? reinterpret_cast<const " << type_name << "*>(&storage_) : nullptr; }\n";
-        os << "    " << type_name << "& " << branch.name << "();\n";
-        os << "    const " << type_name << "& " << branch.name << "() const;\n";
-        os << "    void set_" << branch.name << "(const " << type_name << "& value);\n";
+        os << "    " << type_name << "& emplace_" << branch.name << "();\n";
+        os << "    void set_" << branch.name << "(" << type_name << " value);\n";
     }
     os << "\n    bool serialize(omnibinder::Buffer& buf) const;\n";
     os << "    bool deserialize(omnibinder::Buffer& buf);\n\n";
@@ -589,38 +583,16 @@ void CppCodeGen::genUnionMethods(const UnionDef& u, const std::string& type_name
     for (size_t i = 0; i < u.branches.size(); ++i) {
         const UnionBranchDef& branch = u.branches[i];
         const std::string t = cppTypeName(branch.type);
-        os << t << "& " << type_name << "::" << branch.name << "() {\n";
-        os << "    if (tag_ != " << tag_type << "::" << branch.tag_member << ") {\n";
-        os << "        clear();\n";
-        if (isCppEnum(branch.type)) {
-            os << "        new (&storage_) " << t << "(" << cppEnumFirstValueExpr(branch.type) << ");\n";
-        } else {
-            os << "        new (&storage_) " << t << "();\n";
-        }
-        os << "        tag_ = " << tag_type << "::" << branch.tag_member << ";\n";
-        os << "    }\n";
+        os << t << "& " << type_name << "::emplace_" << branch.name << "() {\n";
+        os << "    clear();\n";
+        os << "    new (&storage_) " << t << "();\n";
+        os << "    tag_ = " << tag_type << "::" << branch.tag_member << ";\n";
         os << "    return *reinterpret_cast<" << t << "*>(&storage_);\n";
         os << "}\n\n";
 
-        os << "const " << t << "& " << type_name << "::" << branch.name
-           << "() const {\n";
-        os << "    if (tag_ != " << tag_type << "::" << branch.tag_member << ") {\n";
-        if (isCppEnum(branch.type)) {
-            os << "        static const " << t << " default_value = "
-               << cppEnumFirstValueExpr(branch.type) << ";\n";
-        } else {
-            os << "        static const " << t << " default_value = " << t << "();\n";
-        }
-        os << "        return default_value;\n";
-        os << "    }\n";
-        os << "    return *reinterpret_cast<const " << t << "*>(&storage_);\n";
-        os << "}\n\n";
-
-        os << "void " << type_name << "::set_" << branch.name << "(const " << t
-           << "& value) {\n";
-        os << "    " << t << " tmp(value);\n";
+        os << "void " << type_name << "::set_" << branch.name << "(" << t << " value) {\n";
         os << "    clear();\n";
-        os << "    new (&storage_) " << t << "(std::move(tmp));\n";
+        os << "    new (&storage_) " << t << "(std::move(value));\n";
         os << "    tag_ = " << tag_type << "::" << branch.tag_member << ";\n";
         os << "}\n\n";
     }
@@ -646,7 +618,7 @@ void CppCodeGen::genUnionSerialize(const UnionDef& u, const std::string& type_na
         os << "    case " << tag_type << "::" << branch.tag_member << ":\n";
         os << "        if (!buf.write" << suffix
            << "(tag_value)) { buf.setWritePosition(start); return false; }\n";
-        emitSerializeValue(branch.type, branch.name + "()", "buf", "        ", 0,
+        emitSerializeValue(branch.type, "(*get_" + branch.name + "())", "buf", "        ", 0,
                            "{ buf.setWritePosition(start); return false; }", os);
         os << "        return true;\n";
     }
@@ -669,7 +641,9 @@ void CppCodeGen::genUnionDeserialize(const UnionDef& u, const std::string& type_
     for (size_t i = 0; i < u.branches.size(); ++i) {
         const UnionBranchDef& branch = u.branches[i];
         os << "    case " << tag_type << "::" << branch.tag_member << ": {\n";
-        emitDeserializeValue(branch.type, branch.name + "()", "buf", "        ", 0,
+        os << "        " << cppTypeName(branch.type) << "& target = emplace_"
+           << branch.name << "();\n";
+        emitDeserializeValue(branch.type, "target", "buf", "        ", 0,
                              "{ clear(); return false; }", os);
         os << "        return true;\n";
         os << "    }\n";

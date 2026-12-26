@@ -154,6 +154,11 @@ void           omni_buffer_reset(omni_buffer_t* buf);
 const uint8_t* omni_buffer_data(const omni_buffer_t* buf);
 size_t         omni_buffer_size(const omni_buffer_t* buf);
 size_t         omni_buffer_remaining(const omni_buffer_t* buf);
+/* @brief 返回当前写游标位置（字节） */
+size_t         omni_buffer_write_position(const omni_buffer_t* buf);
+/* @brief 将写游标恢复到先前位置（不得小于读游标；失败不破坏缓冲内容）
+ * @note 生成代码在序列化失败时用它回滚已追加的部分字节。 */
+void           omni_buffer_set_write_position(omni_buffer_t* buf, size_t pos);
 int            omni_buffer_read_ok(const omni_buffer_t* buf);
 /* @brief 查询底层写入是否仍有效（容量分配/长度检查失败后为 0）
  * @note 生成代码的 `*_serialize` 返回 int，可用本函数区分底层写入失败。 */

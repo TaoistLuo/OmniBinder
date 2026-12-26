@@ -282,7 +282,8 @@ typedef struct demo_SensorData {
 
 void demo_SensorData_init(demo_SensorData* self);
 void demo_SensorData_destroy(demo_SensorData* self);
-void demo_SensorData_serialize(const demo_SensorData* self, omni_buffer_t* buf);
+int demo_SensorData_copy(demo_SensorData* self, const demo_SensorData* other);
+int demo_SensorData_serialize(const demo_SensorData* self, omni_buffer_t* buf);
 int demo_SensorData_deserialize(demo_SensorData* self, omni_buffer_t* buf);
 ```
 
@@ -532,7 +533,7 @@ C handler typedefs are `void`-returning with out parameters (`<pkg>_<Service>_<s
 - `publishes` must name an existing topic in the service's package, not a struct or service
 - by-value cycles among struct/topic/union are rejected, including qualified cross-package cycles; `array<T>` is a container edge and does not itself form a by-value cycle
 - valid forward struct dependencies are ordered before code generation
-- enums need at least one value, unique value names/numbers, and valid non-keyword identifiers; auto-increment must stay in the underlying range; negative values require a signed underlying type
+- enums need at least one value, including a member with value `0` (default-initialized value), unique value names/numbers, and valid non-keyword identifiers; auto-increment must stay in the underlying range; negative values require a signed underlying type
 - generated C enum constant names (`<PKG>_<ENUM>_<VALUE>`, uppercase with `_` separators) must be unique across every package loaded by one compiler invocation; if underscores or case folding make two constants collide, idlc reports both declarations before generating an uncompilable C header
 - a union must explicitly bind an existing enum with a value-0 member; it needs at least one uniquely named branch; each tag must be a member of the bound enum (`MEMBER`, `Enum.MEMBER`, `pkg.Enum.MEMBER`/`pkg.MEMBER`; a qualifier must name the bound enum; numeric literals are rejected), non-zero, and unique in the union
 - union branches cannot be void or a service; the bound enum, branch types and every referenced same-package/cross-package declaration must be inside the file's import closure
@@ -760,7 +761,7 @@ enum Mode : uint8 {   // underlying type may be omitted; default int32
 ```
 
 - Underlying types: `int8`, `uint8`, `int16`, `uint16`, `int32`, `uint32`; omitted means `int32`.
-- At least one value; value names are valid non-keyword identifiers unique within the enum; numeric values are unique.
+- At least one value, including a member with value `0`; value names are valid non-keyword identifiers unique within the enum; numeric values are unique.
 - Explicit values may be negative only with a signed underlying type; auto-increment overflow beyond the underlying range is an error.
 - `enum` is a top-level type; a trailing `;` is optional. Visibility/import rules (same file, cross-package, multi-file same package) match struct.
 - Wire format is exactly the underlying integer width; deserialization preserves unknown numeric values without range checking.
@@ -787,7 +788,7 @@ C constants live in the global identifier namespace. idlc checks generated-name 
 
 An enum works as a struct/topic field, `array<enum>` element (including nested arrays), method parameter and return type. C++ passes enum by value; C treats it as an integer scalar. C array element types are the enum typedef and serialize using the underlying width.
 
-The default value of an enum field or union enum branch is the value of the enum's **first declared member** (no longer a fixed `static_cast<Enum>(0)`, so enums without a zero member do not default to an undeclared number). C++ constructors, union activation and inactive const defaults follow this rule; C `_init` assigns the first value to enum fields and recursively calls nested struct/topic/union `_init` so nested enum fields get the same default. Deserialization still overwrites defaults with wire values and preserves unknown values.
+Every enum must declare a member with value `0`, so default-constructed / `memset`-zeroed enum fields and union `emplace_*` always hold a valid enumerator; semantics do not depend on declaration order and no first-value metadata is needed. C `_init` remains a plain memset. Deserialization still overwrites defaults with wire values and preserves unknown numeric values at the underlying width without range validation.
 
 ### 12.3 Union syntax and semantics
 
@@ -840,24 +841,24 @@ public:
     Payload& operator=(Payload&&) noexcept;
     ~Payload();
     void clear();
-    Tag tag() const;
+    ::demo::PayloadTag tag() const;
 
     bool is_code() const noexcept;
     int32_t* get_code() noexcept;               // checked access: nullptr if inactive, does not mutate
     const int32_t* get_code() const noexcept;
-    int32_t& code();                            // clears and default-constructs branch if inactive
-    const int32_t& code() const;                // inactive: static default, object unchanged
-    void set_code(const int32_t& value);        // temp-copies, clears old branch, move-activates (self-alias safe)
+    int32_t& emplace_code();                    // explicitly clear and default-construct branch, returns ref
+    void set_code(int32_t value);               // by-value parameter, clear + move-construct (self-alias safe)
 
-    // Every branch gets is_<name>/get_<name>/<name>()/set_<name>
+    // Every branch gets is_<name>/get_<name>/emplace_<name>/set_<name>
     bool serialize(omnibinder::Buffer& buf) const;
     bool deserialize(omnibinder::Buffer& buf);
 };
 ```
 
 - Copy/move construction and assignment copy/move the active branch; destructor/`clear()` destroys only the active branch and resets the tag to 0.
-- Prefer `get_<name>()` when reading a branch (no activation, returns `nullptr` when inactive) instead of accidentally calling `<name>()` on a non-const object and silently activating another branch; enum branch activation and inactive const defaults use the enum's first declared value.
-- Setters are self-alias safe (`p.set_text(p.text())`): they construct `T tmp(value)` on the stack, then `clear()` and move-construct into storage. If `serialize` fails it restores the original buffer write cursor (`setWritePosition(start)`) and leaves the object tag unchanged.
+- Reading a branch uses only `get_<name>()` (no activation; `nullptr` when inactive). The old implicit `<name>()` accessors that could silently activate a branch or return a shared static default are gone; always check `tag()`/`is_<name>()` or the pointer before dereferencing.
+- Use `emplace_<name>()` to explicitly activate a default-constructed branch (enum branches use value 0, matching their zero member); use `set_<name>(T value)` to assign a value. Setters take the argument by value, then `clear()` and move-construct into storage, so self-alias calls such as `p.set_text(*p.get_text())` are safe and rvalue calls move directly.
+- Pointers returned by `get_<name>()` point into internal storage and become invalid after `clear()`, `set_*`, `emplace_*`, assignment or destruction; do not keep them across those operations. If `serialize` fails it restores the original buffer write cursor (`setWritePosition(start)`) and leaves the object tag unchanged.
 - `std::vector<Payload>` is default-constructible/copyable/movable; `array<union>` generates `std::vector<Payload>`. Struct/union recursion uses `.serialize/.deserialize`; enums use underlying integer `writeUint8/tryReadUint8`, etc.
 - Union parameters/returns and topic fields work like ordinary structs; failures propagate as `ERR_SERIALIZE` / `ERR_DESERIALIZE`.
 
@@ -882,8 +883,9 @@ typedef struct demo_Payload {
 Branch member representation: primitives/enums are direct fields; string is `char*`; bytes is `struct { uint8_t* data; uint32_t len; } <name>;`; struct/topic/union is the generated type (by value); `array<T>` is the generated array struct type. Generated functions (`<pkg>_<Union>` prefix):
 
 ```c
-void demo_Payload_init(demo_Payload* self);                 // zero, tag=0; enum first values / nested defaults
+void demo_Payload_init(demo_Payload* self);                 // zero, tag=0; enum fields default to 0
 void demo_Payload_destroy(demo_Payload* self);              // release based on current tag
+int  demo_Payload_copy(demo_Payload* self, const demo_Payload* other); // deep copy, 1/0
 void demo_Payload_clear(demo_Payload* self);                // release active branch, tag=0
 int  demo_Payload_is_code(const demo_Payload* self);
 void demo_Payload_set_code(demo_Payload* self, int32_t value);
@@ -896,11 +898,12 @@ int  demo_Payload_serialize(const demo_Payload* self, omni_buffer_t* buf);
 int  demo_Payload_deserialize(demo_Payload* self, omni_buffer_t* buf);
 ```
 
-- Setters copy into a temporary before clearing the old branch and taking ownership; string uses `omni_strdup`, bytes uses `omni_malloc+memcpy`, struct/topic/union/array deep-copy via serialize+deserialize. Allocation/copy failure keeps the old branch intact (or leaves the union Unset when there was none), and calls such as `set_text(p.value.text)` are self-alias safe. Branches composed only of scalars/enums and plain nested struct/topic types (no string/bytes/array/union) use a stack value-copy fast path without creating a temporary Buffer; dynamic branches still use the generic deep-copy path.
+- Every generated C struct/topic/union/array has `int <Type>_copy(<Type>* self, const <Type>* other)`: returns 1/0; `self == other` returns 1; otherwise it destroys and initializes `self`, then deep-copies fields: strings via `omni_strdup`, bytes via `omni_malloc+memcpy`, arrays and nested struct/topic/union via their `_copy`. On failure it cleans self back to initialized state and returns 0. Null pointers return 0. For structs/topics composed only of scalars/enums and plain nested struct/topic, `_copy` reduces to a plain C struct assignment.
+- Union setters first `_init` + `_copy` into an independent temporary (self-alias safe), then on success clear the old branch and take ownership; they no longer create a temporary Buffer or route composite copies through serialize/deserialize. Failure keeps the old branch unchanged. `string`/`bytes` setters likewise finish allocation/copy before clearing the old branch.
 - `destroy`/`clear`/failed deserialize frees only the active branch based on the current tag: bytes frees `value.<name>.data`, arrays call `*_destroy`, struct/topic/union call `_destroy`.
 - `tag_name` returns the enum member name for every known bound-enum value (including the value-0 Unset member); unknown tags return `"UNKNOWN"`.
 - All generated C `*_serialize` functions (struct/topic/union/array) return `int` (1 success, 0 failure), matching the C++ `bool serialize` contract; `*_deserialize` also returns `int` (1/0). C generation remains C-only and depends only on `<stdint.h>`/the omnibinder C runtime.
-- C serializers propagate nested struct/topic/union/array return values and check `omni_buffer_write_ok(buf)` before returning success; union branches additionally check `omni_buffer_error(buf)`, so unknown tags, nested union failures, and buffer write failures all propagate as 0. Generated setters, Stub/Proxy parameter/return paths, and broadcast helpers check these returns and return `OMNI_ERR_SERIALIZE` or keep the previous branch unchanged. A successful path does not clear an existing buffer error, so callers should serialize into a fresh/cleared buffer or handle prior errors first.
+- C serializers propagate nested struct/topic/union/array return values and check `omni_buffer_write_ok(buf)` before returning success; union branches additionally check `omni_buffer_error(buf)`, so unknown tags, nested union failures, and buffer write failures all propagate as 0. Every generated C `*_serialize` records `start = omni_buffer_write_position(buf)` and on any failure calls `omni_buffer_set_write_position(buf, start)` before returning 0, preserving the caller's prior buffer prefix (error flags remain for inspection). Generated setters, Stub/Proxy parameter/return paths, and broadcast helpers check these returns and return `OMNI_ERR_SERIALIZE` or keep the previous branch unchanged. A successful path does not clear an existing buffer error, so callers should serialize into a fresh/cleared buffer or handle prior errors first.
 
 ### 12.7 omni-cli JSON and tooling support
 

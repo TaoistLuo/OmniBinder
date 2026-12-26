@@ -222,6 +222,16 @@ size_t omni_buffer_remaining(const omni_buffer_t* buf) {
     return buf ? buf->buf.remaining() : 0;
 }
 
+size_t omni_buffer_write_position(const omni_buffer_t* buf) {
+    return buf ? buf->buf.writePosition() : 0;
+}
+
+void omni_buffer_set_write_position(omni_buffer_t* buf, size_t pos) {
+    if (buf) {
+        buf->buf.setWritePosition(pos);
+    }
+}
+
 int omni_buffer_read_ok(const omni_buffer_t* buf) {
     return (buf && buf->read_ok) ? 1 : 0;
 }
